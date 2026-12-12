@@ -23,7 +23,7 @@ The one saved word that says where a **Session** last stood: the **Capture phase
 _Avoid_: pipeline status, phase
 
 **Offline failed**:
-The **Session status** when processing reached the end but part of the AI analysis could not run.
+The **Session status** used when analysis failed or a manually selected primary transcript is waiting for Retry Analysis. Launch leaves this **Session** for manual review.
 
 **Invalidate**:
 To mark a **Stage** and every later **Stage** as not done, because their inputs changed.
@@ -47,4 +47,4 @@ A **Session** whose synthesizing **Stage** is done and whose brief and agent con
 An **Offline failed** **Session** that is not **Export ready**.
 
 **Prunable**:
-A completed **Session** that retention may delete once it is old enough.
+A completed **Session** with every **Stage** done. Retention can remove it once it is old enough and its manifest matches the folder.

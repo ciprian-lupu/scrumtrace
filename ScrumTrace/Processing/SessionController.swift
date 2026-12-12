@@ -133,6 +133,7 @@ final class SessionController: ObservableObject {
     var isMainWindowOpen: @MainActor () -> Bool = { false }
     /// Opens a new ScrumTrace with these arguments and quits this one. Tests replace it.
     var relaunchApplication: @MainActor ([String]) -> Void = { CapturePermissions.relaunchRunningApp(arguments: $0) }
+    var presentAudioUploadConsent: @MainActor (NSAlert) -> Bool = { $0.runModal() == .alertFirstButtonReturn }
     #endif
     /// Tests only. Answers the upload consent question in place of the modal alert, which would block the test.
     var uploadConsentPromptForTesting: (@MainActor () -> UploadConsent)?
@@ -673,18 +674,29 @@ final class SessionController: ObservableObject {
             lastSessionId = sessionId
             statusLine = "Selected transcript is now primary. Re-run analysis to generate results for it."
         } catch { statusLine = error.localizedDescription; lastError = error.localizedDescription }
+        // A partial promotion can also invalidate earlier results. Retry must
+        // never merge the previous completion back into this recording.
+        if manifest?.sessionId == sessionId {
+            manifest = try? vault.loadManifest(id: sessionId)
+        }
     }
 
     private func requestAudioUploadConsent(sessionId: String, services: [TranscriptionServiceConfiguration]) -> Bool {
         #if os(macOS)
-        let duration = vault.recentSessions().first(where: { $0.sessionId == sessionId })?.duration.mediaSeconds ?? 0
+        let duration = (try? vault.loadManifest(id: sessionId))?.duration.mediaSeconds ?? 0
+        let durationText: String
+        if let seconds = Int(exactly: duration.rounded(.up)), seconds > 0 {
+            durationText = "about \(seconds) seconds"
+        } else {
+            durationText = "duration unknown"
+        }
         let sessionURL = vault.sessionURL(id: sessionId)
         let audioSources = TranscriptionComparisonRunner.uploadDescription(sessionURL: sessionURL)
         let rows = services.map { "• \($0.service.name)\n  \($0.service.endpoint)\n  Model: \($0.service.model)" }.joined(separator: "\n")
         let alert = NSAlert()
         alert.messageText = "Send meeting audio to transcription services?"
         alert.informativeText = """
-        The selected cloud services receive only this captured audio (about \(Int(duration)) seconds), serially: \(audioSources). This is audio upload, separate from AI-analysis consent.
+        The selected cloud services receive only this captured audio (\(durationText)), serially: \(audioSources). This is audio upload, separate from AI-analysis consent.
 
         \(rows)
 
@@ -692,7 +704,7 @@ final class SessionController: ObservableObject {
         """
         alert.addButton(withTitle: "Approve audio upload")
         alert.addButton(withTitle: "Cancel")
-        let approved = alert.runModal() == .alertFirstButtonReturn
+        let approved = presentAudioUploadConsent(alert)
         AgentLog.event("transcription_audio_consent", ["approved": approved ? "1" : "0", "destinations": String(services.count)])
         return approved
         #else
@@ -959,7 +971,7 @@ final class SessionController: ObservableObject {
             mediaSeconds: clock.currentMediaSeconds()
         )
         local.pauses = clock.snapshotPauses()
-        local.lifecycle.recordQuit(
+        local.recordQuit(
             hasMedia: local.duration.mediaSeconds > 0,
             captureClosed: captureClosed
         )
@@ -1131,7 +1143,7 @@ final class SessionController: ObservableObject {
             }
             if var local = manifest {
                 if let capture = CapturePhase(phase) {
-                    local.lifecycle.recordCapture(capture)
+                    local.recordCapture(capture)
                 }
                 do {
                     try vault.write(manifest: &local)
@@ -1212,7 +1224,7 @@ final class SessionController: ObservableObject {
         metadataTimer?.invalidate()
         metadataTimer = nil
         var local = manifest
-        local?.lifecycle.recordStop()
+        local?.recordStop()
         local?.duration = DurationPair(
             wallSeconds: clock.currentWallSeconds(),
             mediaSeconds: clock.currentMediaSeconds()
@@ -1348,6 +1360,11 @@ final class SessionController: ObservableObject {
         localOnly: Bool
     ) async {
         do {
+            // Only a live Stop can recover an unsaved recording from memory.
+            // A retry must never restore cached approval for a different transcript.
+            guard diskManifest != nil || processing?.origin == .stop else {
+                throw SettingsValidationError("Could not read the recording manifest. The recording was not changed.")
+            }
             var local = diskManifest
             if let memory = manifest, memory.sessionId == sessionId {
                 if let disk = local {
@@ -1371,13 +1388,13 @@ final class SessionController: ObservableObject {
                 } else if !canUseService {
                     local.uploadConsent.approved = false
                     AgentLog.event("consent_skipped", ["reason": "key_missing"])
-                } else if !local.uploadConsent.approved || local.uploadConsent.needsReprompt(destinations: destinations) {
+                } else if local.uploadConsent.needsReprompt(destinations: destinations) {
                     let previous = local.uploadConsent
                     let askedBefore = !previous.destinations.isEmpty || !previous.provider.isEmpty
                     local.uploadConsent = uploadConsentPromptForTesting?() ?? requestUploadConsent(destinations: destinations)
                     if local.uploadConsent.approved && askedBefore && (previous.needsReprompt(destinations: destinations)
                         || previous.includesClipVideo != local.uploadConsent.includesClipVideo) {
-                        local.lifecycle.invalidate(from: .evaluating)
+                        local.invalidate(from: .evaluating)
                         let unchanged = Set(destinations.filter { previous.destinations.contains($0) }.map(\.serviceId))
                         local.tasks.removeAll { !unchanged.contains($0.serviceId ?? "") }
                         for index in local.slices.indices {
@@ -1423,7 +1440,7 @@ final class SessionController: ObservableObject {
                     guard let success = runs.last(where: { $0.status == .succeeded }) else {
                         throw SettingsValidationError(runs.last?.diagnostic ?? "Cloud transcription did not return a usable result.")
                     }
-                    _ = try processor!.selectPrimaryTranscription(sessionId: sessionId, runID: success.id)
+                    _ = try processor!.selectPrimaryTranscription(sessionId: sessionId, runID: success.id, origin: .defaultSpeech)
                     whisperModel = settings.whisperModel
                 }
             } else if let speech = defaultSpeech {
@@ -1481,9 +1498,9 @@ final class SessionController: ObservableObject {
                 finishProcessing(.failed("The processor is missing."), sessionId: sessionId)
             }
         } catch is CancellationError {
-            // Finish later. The manifest keeps the status the last stage wrote; nothing else was written.
-            let onDisk = (try? vault.loadManifest(id: sessionId))?.pipelineStatus ?? phase
-            phase = onDisk
+            // Finish later releases the live controls. The saved status may still
+            // describe an interrupted capture if a retry was loading the model.
+            phase = .idle
             statusLine = "Finish later — Retry analysis finishes this recording"
             AgentLog.event("processor_deferred", [
                 "session": sessionId,
@@ -1910,14 +1927,14 @@ final class SessionController: ObservableObject {
     private func persistLivePipelineStatus() {
         guard var local = manifest else { return }
         if isRecording {
-            local.lifecycle.recordCapture(captureState == .paused ? .paused : .recording)
+            local.recordCapture(captureState == .paused ? .paused : .recording)
             local.pauses = clock.snapshotPauses()
             local.duration = DurationPair(
                 wallSeconds: clock.currentWallSeconds(),
                 mediaSeconds: clock.currentMediaSeconds()
             )
         } else if let capture = CapturePhase(phase) {
-            local.lifecycle.recordCapture(capture)
+            local.recordCapture(capture)
         }
         do {
             try vault.write(manifest: &local)
@@ -2005,7 +2022,7 @@ final class SessionController: ObservableObject {
         }
         local.duration = memory.duration
         local.pauses = memory.pauses
-        local.lifecycle.takeStatus(from: memory.lifecycle)
+        local.takeStatus(from: memory.lifecycle)
         return local
     }
 

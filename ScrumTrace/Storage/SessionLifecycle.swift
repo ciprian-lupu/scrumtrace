@@ -121,9 +121,10 @@ struct SessionLifecycle: Equatable, Sendable {
         status == .recording || status == .paused
     }
 
-    /// Retention may delete it once it is old enough.
+    /// Older speaker exports could set completed without finishing analysis.
+    /// Require every stage before permanently deleting a Session.
     var isPrunable: Bool {
-        status == .completed
+        status == .completed && Stage.allCases.allSatisfy(isDone)
     }
 
     /// The brief and agent context exist and synthesizing is done.

@@ -208,7 +208,7 @@ Zip is built from an **explicit allow-list** of paths under `export/`, never by 
 }
 ```
 
-`confirmed` is granted only when **all** of: `decision == keep`, `confidence >= 0.55`, `source_slice_id` exists, at least one `evidence_media` path exists on disk under `export/` after projection, quotes (if any) fall inside a transcript segment, `inferred` is not copied into `observed`/`stated`.
+`confirmed` is granted only when **all** of: `decision == keep`, `confidence >= 0.55`, `source_slice_id` exists, at least one `evidence_media` path exists on disk under `export/` after projection, quotes (if any) fall inside a transcript segment, at least one of `observed` or `stated` contains non-whitespace text, and neither copies a non-empty `inferred` value.
 
 ---
 

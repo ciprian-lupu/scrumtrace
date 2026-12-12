@@ -2956,7 +2956,8 @@ struct SessionManifest: Codable, Sendable {
     var sessionId: String
     var createdAt: Date
     /// The Session status and done Stages. Saved flat as `pipeline_status` and `completed_stages`.
-    var lifecycle: SessionLifecycle
+    private var savedLifecycle: SessionLifecycle
+    var lifecycle: SessionLifecycle { savedLifecycle }
     var duration: DurationPair
     var pauses: [PauseInterval]
     var productContext: ProductContext
@@ -2996,7 +2997,7 @@ struct SessionManifest: Codable, Sendable {
             manifestVersion: MediaBudget.manifestVersion,
             sessionId: sessionId,
             createdAt: Date(),
-            lifecycle: .new,
+            savedLifecycle: .new,
             duration: DurationPair(wallSeconds: 0, mediaSeconds: 0),
             pauses: [],
             productContext: product,
@@ -3014,7 +3015,21 @@ struct SessionManifest: Codable, Sendable {
         completedStages.contains(stage)
     }
 
-    /// Read-only views of the lifecycle. Every change goes through `lifecycle`.
+    // Expose transitions without granting callers write access to the whole lifecycle.
+    mutating func recordCapture(_ phase: CapturePhase) { savedLifecycle.recordCapture(phase) }
+    mutating func recordStop() { savedLifecycle.recordStop() }
+    mutating func recordQuit(hasMedia: Bool, captureClosed: Bool) {
+        savedLifecycle.recordQuit(hasMedia: hasMedia, captureClosed: captureClosed)
+    }
+
+    mutating func begin(_ stage: SessionLifecycle.Stage) { savedLifecycle.begin(stage) }
+    mutating func complete(_ stage: SessionLifecycle.Stage) { savedLifecycle.complete(stage) }
+    mutating func invalidate(from stage: SessionLifecycle.Stage) { savedLifecycle.invalidate(from: stage) }
+    mutating func clearAllStages() { savedLifecycle.clearAllStages() }
+    mutating func finish(offlineFailed: Bool) { savedLifecycle.finish(offlineFailed: offlineFailed) }
+    mutating func markOfflineFailed() { savedLifecycle.markOfflineFailed() }
+    mutating func takeStatus(from live: SessionLifecycle) { savedLifecycle.takeStatus(from: live) }
+
     var pipelineStatus: PipelineStatus { lifecycle.status }
     var completedStages: [PipelineStatus] { lifecycle.completedStages }
 }
@@ -3026,7 +3041,7 @@ extension SessionManifest {
         manifestVersion = try container.decode(String.self, forKey: .manifestVersion)
         sessionId = try container.decode(String.self, forKey: .sessionId)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
-        lifecycle = SessionLifecycle(
+        savedLifecycle = SessionLifecycle(
             status: try container.decode(PipelineStatus.self, forKey: .pipelineStatus),
             completedStages: try container.decode([PipelineStatus].self, forKey: .completedStages)
         )

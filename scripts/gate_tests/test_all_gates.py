@@ -402,8 +402,8 @@ def test_all_synthetic_passes_return_zero() -> None:
             assert summary["gates"][name]["status"] == "pass"
 
 
-def test_strict_artifact_map_rejects_unknown_keys_and_reuse() -> None:
-    artifact = {
+def _valid_artifact_map() -> dict:
+    return {
         "minus0": {"session": "/s/minus0", "log": "/l/all", "log_start_line": 1},
         "0": {"log": "/l/all", "log_start_line": 2},
         "1/2": {
@@ -435,6 +435,10 @@ def test_strict_artifact_map_rejects_unknown_keys_and_reuse() -> None:
         },
         "6": {"session": "/s/pipeline"},
     }
+
+
+def test_strict_artifact_map_rejects_unknown_keys_and_reuse() -> None:
+    artifact = _valid_artifact_map()
     assert AGGREGATE.validate_artifact_map(artifact, strict=True) == []
 
     artifact["3"]["unexpected"] = True
@@ -452,7 +456,39 @@ def test_strict_artifact_map_rejects_unknown_keys_and_reuse() -> None:
     assert "log_window_reused:5.denied,5.invalid_key" in errors
 
 
+def test_text_is_not_manual_acceptance() -> None:
+    artifact = _valid_artifact_map()
+    artifact["1/2"].update(
+        manual_video_scrub_ok="false", manual_audio_scrub_ok="false", ptt_temp_deleted_ok="false"
+    )
+    artifact["4"]["chrome_playback_ok"] = "false"
+    expected = {
+        "1/2_manual_video_scrub_ok_must_be_boolean",
+        "1/2_manual_audio_scrub_ok_must_be_boolean",
+        "1/2_ptt_temp_deleted_ok_must_be_boolean",
+        "4_chrome_playback_ok_must_be_boolean",
+    }
+    assert set(AGGREGATE.validate_artifact_map(artifact, strict=True)) == expected
+    assert set(AGGREGATE.validate_artifact_map(artifact, strict=False)) == expected
+
+
+def test_gate1_flags_require_explicit_affirmation() -> None:
+    entry = {
+        "session": "/s/one",
+        "manual_video_scrub_ok": "false",
+        "manual_audio_scrub_ok": False,
+    }
+    args = AGGREGATE.gate1_args_from_entry(
+        entry, token="T", passphrase="P", manual_video=False, manual_audio=True,
+        av_offset_ms=12, ptt_ok=False,
+    )
+    assert args is not None
+    assert not {"--manual-video-scrub-ok", "--manual-audio-scrub-ok", "--ptt-temp-deleted-ok"}.intersection(args), args
+
+
 def main() -> None:
+    test_gate1_flags_require_explicit_affirmation()
+    test_text_is_not_manual_acceptance()
     test_inspect_all_gates_mock_only()
     test_child_exit_0_malformed_json_fails()
     test_child_exit_2_is_blocked()

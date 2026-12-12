@@ -1716,7 +1716,7 @@ struct RecordingsTable: View {
                     .truncationMode(.tail)
                     .help(text)
             }
-            .width(min: 120, ideal: 174)
+            .width(min: 120, ideal: 176)
             TableColumn("Context / product") { entry in
                 RecordingContextCell(entry: entry)
             }

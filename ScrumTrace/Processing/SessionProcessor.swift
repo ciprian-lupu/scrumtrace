@@ -72,19 +72,37 @@ final class SessionProcessor: @unchecked Sendable {
         return transcript.hasTimedSegments && !transcript.needsTranscriptionRetry
     }
 
+    enum PrimarySelection { case manual, defaultSpeech }
+
     /// Promote a reviewed comparative result to the normal transcript. Earlier
     /// runs remain private history. Dependent slices and AI outputs are cleared
     /// so no old analysis is presented as belonging to the new text.
-    func selectPrimaryTranscription(sessionId: String, runID: String) throws -> FullTranscript {
+    func selectPrimaryTranscription(
+        sessionId: String, runID: String, origin: PrimarySelection = .manual
+    ) throws -> FullTranscript {
         let sessionURL = vault.sessionURL(id: sessionId)
         try requireUsableSession(sessionURL, id: sessionId)
-        let transcript = try TranscriptionRunStore.selectPrimary(id: runID, sessionURL: sessionURL)
         var manifest = try vault.loadManifest(id: sessionId)
         manifest.slices = []
         manifest.tasks = []
-        manifest.lifecycle.invalidate(from: .slicing)
-        manifest.lifecycle.complete(.transcribing)
-        manifest.lifecycle.begin(.transcribing)
+        manifest.invalidate(from: .slicing)
+        let transcript = try TranscriptionRunStore.selectPrimary(id: runID, sessionURL: sessionURL) {
+            // A failed selection marker can leave the new transcript on disk.
+            // Recovery may no longer use a cached copy of the previous text.
+            writtenTranscript = nil
+            guard origin == .manual else { return }
+            // Persist Needs attention and revoke approval before replacing text.
+            // Even a partial write must wait for Retry and fresh upload consent.
+            manifest.markOfflineFailed()
+            if manifest.uploadConsent.approved { manifest.uploadConsent = .denied }
+            try vault.write(manifest: &manifest)
+        }
+        writtenTranscript = transcript
+        manifest.complete(.transcribing)
+        if origin == .defaultSpeech {
+            // The chosen cloud service just produced this run's transcript.
+            manifest.begin(.transcribing)
+        }
         try vault.write(manifest: &manifest)
         // Remove stale brief, clips, projection and pack before any later Retry
         // can produce evidence from the newly selected transcript.
@@ -135,7 +153,7 @@ final class SessionProcessor: @unchecked Sendable {
                     manifest.pauses = rebuilt
                 }
             }
-            manifest.lifecycle.begin(.transcribing)
+            manifest.begin(.transcribing)
             try vault.write(manifest: &manifest)
         }
 
@@ -146,14 +164,14 @@ final class SessionProcessor: @unchecked Sendable {
         if !manifest.hasCompleted(.transcribing),
            let primary = SpeakerTimeline.load(sessionURL: sessionURL),
            primary.hasTimedSegments, !primary.needsTranscriptionRetry {
-            manifest.lifecycle.complete(.transcribing)
-            manifest.lifecycle.begin(.transcribing)
+            manifest.complete(.transcribing)
+            manifest.begin(.transcribing)
             try vault.write(manifest: &manifest)
         }
         if manifest.hasCompleted(.transcribing),
            let archived = SpeakerTimeline.load(sessionURL: sessionURL), archived.needsTranscriptionRetry {
-            manifest.lifecycle.invalidate(from: .transcribing)
-            manifest.lifecycle.begin(.transcribing)
+            manifest.invalidate(from: .transcribing)
+            manifest.begin(.transcribing)
             try vault.write(manifest: &manifest)
         }
 
@@ -163,7 +181,7 @@ final class SessionProcessor: @unchecked Sendable {
             timing.whisperIncomplete = false
             try timing.write(sessionURL: sessionURL)
             await onStatus(.transcribing, "Loading Whisper model…")
-            manifest.lifecycle.begin(.transcribing)
+            manifest.begin(.transcribing)
             try vault.write(manifest: &manifest)
             let whisperStarted = Date()
             try Task.checkCancellation()
@@ -222,7 +240,7 @@ final class SessionProcessor: @unchecked Sendable {
             if transcriber.isReady || !hadAudio {
                 let ranAPass = !(transcript.sources ?? []).isEmpty || !transcript.segments.isEmpty
                 if !hadAudio || (ranAPass && !transcribed.incomplete) {
-                    manifest.lifecycle.complete(.transcribing)
+                    manifest.complete(.transcribing)
                     justFinishedTranscribing = true
                 }
             }
@@ -265,15 +283,15 @@ final class SessionProcessor: @unchecked Sendable {
                 )
                 recoveredReadableTranscript = true
             } else {
-                manifest.lifecycle.invalidate(from: .transcribing)
-                manifest.lifecycle.begin(.transcribing)
+                manifest.invalidate(from: .transcribing)
+                manifest.begin(.transcribing)
                 manifest.tasks = []
                 try vault.write(manifest: &manifest)
             }
         }
 
         if justFinishedTranscribing || recoveredReadableTranscript {
-            manifest.lifecycle.invalidate(from: .slicing)
+            manifest.invalidate(from: .slicing)
             manifest.tasks = []
             // Persist immediately so a crash during clip export cannot leave
             // slicing marked complete on disk while the new transcript is unused.
@@ -292,7 +310,7 @@ final class SessionProcessor: @unchecked Sendable {
         if localInputsChanged {
             invalidateStaleProviderResults(manifest: &manifest)
             manifest.localProcedure = nil
-            manifest.lifecycle.invalidate(from: .slicing)
+            manifest.invalidate(from: .slicing)
             manifest.slices = []
             try vault.write(manifest: &manifest)
         }
@@ -303,7 +321,7 @@ final class SessionProcessor: @unchecked Sendable {
                 let slicingStarted = Date()
                 await onEvent(.stage(.slicing))
                 await onStatus(.slicing, "Cutting evidence windows to the media budget")
-                manifest.lifecycle.begin(.slicing)
+                manifest.begin(.slicing)
                 let slices = slicer.slice(
                     shots: manifest.shots,
                     pins: effectivePins,
@@ -344,7 +362,7 @@ final class SessionProcessor: @unchecked Sendable {
                     await onProgress("Generating clips", Double(exported.count) / Double(max(1, slices.count)))
                 }
                 manifest.slices = exported
-                manifest.lifecycle.complete(.slicing)
+                manifest.complete(.slicing)
                 timing.stageSeconds[ProcessingStage.slicing.rawValue] = Date().timeIntervalSince(slicingStarted)
                 AgentLog.event("slice_done", [
                     "session": sessionId,
@@ -396,7 +414,7 @@ final class SessionProcessor: @unchecked Sendable {
                 if manifest.slices.contains(where: { $0.analysisStatus != .success }) {
                     abandonEvaluate(manifest: &manifest, failedStatus: .skipped, markOffline: false)
                 } else {
-                    manifest.lifecycle.complete(.evaluating)
+                    manifest.complete(.evaluating)
                 }
                 try vault.write(manifest: &manifest)
             } else if !manifest.uploadConsent.approved {
@@ -459,7 +477,7 @@ final class SessionProcessor: @unchecked Sendable {
                 await onEvent(.stage(.evaluating))
                 resetEvalAuthGate()
                 await onStatus(.evaluating, "Evaluating slices with the configured model")
-                manifest.lifecycle.begin(.evaluating)
+                manifest.begin(.evaluating)
                 let provider = providerFactory(configuration)
                 var tasks = manifest.tasks.filter { task in
                     manifest.slices.first { $0.sliceId == task.sourceSliceId }?.analysisStatus == .success
@@ -502,10 +520,10 @@ final class SessionProcessor: @unchecked Sendable {
                 manifest.slices = updatedSlices.sorted { $0.sliceId < $1.sliceId }
                 mergeUncoveredReview(manifest: &manifest, kept: tasks)
                 let anyFailed = manifest.slices.contains { $0.analysisStatus == .offlineFailed }
-                manifest.lifecycle.complete(.evaluating)
+                manifest.complete(.evaluating)
                 timing.stageSeconds[ProcessingStage.evaluating.rawValue] = Date().timeIntervalSince(evaluatingStarted)
                 if anyFailed {
-                    manifest.lifecycle.markOfflineFailed()
+                    manifest.markOfflineFailed()
                 }
                 AgentLog.event("eval_done", [
                     "session": sessionId,
@@ -529,7 +547,7 @@ final class SessionProcessor: @unchecked Sendable {
                 .transcribing,
                 "Transcription is incomplete — the local export is available, and Retry Analysis can continue."
             )
-            manifest.lifecycle.begin(.transcribing)
+            manifest.begin(.transcribing)
             try vault.write(manifest: &manifest)
             try await writeIncompleteHandoff(
                 sessionId: sessionId, sessionURL: sessionURL, manifest: &manifest,
@@ -540,9 +558,10 @@ final class SessionProcessor: @unchecked Sendable {
         } else {
             await onStatus(.synthesizing, "Writing AGENT_CONTEXT.md and SESSION_BRIEF.html")
         }
-        manifest.lifecycle.begin(.synthesizing)
+        manifest.begin(.synthesizing)
         return try await finishExport(sessionId: sessionId, sessionURL: sessionURL, manifest: &manifest,
-                                      transcript: transcript, pins: effectivePins, timing: &timing, onStatus: onStatus)
+                                      transcript: transcript, pins: effectivePins, timing: &timing,
+                                      completesAnalysis: true, onStatus: onStatus)
     }
 
     /// Local-only edits never call a provider or rerun task synthesis. Names
@@ -584,12 +603,15 @@ final class SessionProcessor: @unchecked Sendable {
         var timing = PipelineTiming.load(sessionURL: sessionURL) ?? PipelineTiming()
         _ = try await finishExport(sessionId: sessionId, sessionURL: sessionURL, manifest: &manifest,
                                    transcript: transcript, pins: vault.loadPinTimes(sessionId: sessionId),
-                                   timing: &timing, onStatus: onStatus)
+                                   timing: &timing, completesAnalysis: false, onStatus: onStatus)
         return transcript
     }
 
+    /// Rebuilding the pack after a speaker edit cannot certify any pending stage,
+    /// either in the exported manifest or in the vault used for launch recovery and retention.
     private func finishExport(sessionId: String, sessionURL: URL, manifest: inout SessionManifest,
                               transcript: FullTranscript, pins: [TimeInterval], timing: inout PipelineTiming,
+                              completesAnalysis: Bool,
                               onStatus: @escaping @MainActor (PipelineStatus, String) -> Void) async throws -> SessionManifest {
         try refreshLocalProcedure(sessionId: sessionId, sessionURL: sessionURL, manifest: &manifest, transcript: transcript, pins: pins)
         let excerpts = excerptMap(manifest: manifest)
@@ -599,9 +621,11 @@ final class SessionProcessor: @unchecked Sendable {
             manifest: manifest,
             includeFullTranscript: manifest.includeFullTranscriptInZip
         )
-        projection.manifest.lifecycle.finish(
-            offlineFailed: manifest.slices.contains(where: { $0.analysisStatus == .offlineFailed })
-        )
+        if completesAnalysis {
+            projection.manifest.finish(
+                offlineFailed: manifest.slices.contains(where: { $0.analysisStatus == .offlineFailed })
+            )
+        }
         projection.manifest.tasks = EvidenceValidator.applyExportEvidence(
             tasks: projection.manifest.tasks,
             sessionURL: sessionURL,
@@ -807,9 +831,11 @@ final class SessionProcessor: @unchecked Sendable {
             canonical: manifest.tasks,
             projected: projection.manifest.tasks
         )
-        manifest.lifecycle.finish(
-            offlineFailed: manifest.slices.contains(where: { $0.analysisStatus == .offlineFailed })
-        )
+        if completesAnalysis {
+            manifest.finish(
+                offlineFailed: manifest.slices.contains(where: { $0.analysisStatus == .offlineFailed })
+            )
+        }
         try vault.write(manifest: &manifest)
         let exportReady = zipBytes > 0
             && zipBytes <= MediaBudget.maxZipBytes
@@ -856,7 +882,7 @@ final class SessionProcessor: @unchecked Sendable {
                 return stale
             }
         }
-        manifest.lifecycle.invalidate(from: .evaluating)
+        manifest.invalidate(from: .evaluating)
     }
 
     /// Build from the latest disk snapshot, then verify every source again
@@ -1307,7 +1333,7 @@ final class SessionProcessor: @unchecked Sendable {
             throw SettingsValidationError("Approve the selected comparison destinations before uploading.")
         }
         resetEvalAuthGate()
-        manifest.lifecycle.begin(.evaluating)
+        manifest.begin(.evaluating)
         let cache = ComparisonInputCache(slices: manifest.slices)
         let totalCalls = services.count * manifest.slices.count
         var doneCalls = 0
@@ -1379,9 +1405,9 @@ final class SessionProcessor: @unchecked Sendable {
             }
         }
         for index in manifest.slices.indices { refreshLegacyStatus(&manifest.slices[index]) }
-        manifest.lifecycle.complete(.evaluating)
+        manifest.complete(.evaluating)
         if manifest.slices.contains(where: { $0.serviceEvaluations.contains { $0.status == .offlineFailed } }) {
-            manifest.lifecycle.markOfflineFailed()
+            manifest.markOfflineFailed()
         }
         AgentLog.event("eval_done", ["session": manifest.sessionId, "clips": String(manifest.slices.count), "services": String(services.count), "approved": manifest.uploadConsent.approved ? "1" : "0"])
         try vault.write(manifest: &manifest)
@@ -2034,7 +2060,7 @@ final class SessionProcessor: @unchecked Sendable {
                 }
                 refreshLegacyStatus(&manifest.slices[index])
             }
-            manifest.lifecycle.complete(.evaluating)
+            manifest.complete(.evaluating)
             return
         }
         let kept = manifest.tasks.filter { task in
@@ -2046,9 +2072,9 @@ final class SessionProcessor: @unchecked Sendable {
         // D7: pin/keyword clips still in export/ must not vanish because a Shot
         // already produced a kept task (or because consent was denied on retry).
         mergeUncoveredReview(manifest: &manifest, kept: kept)
-        manifest.lifecycle.complete(.evaluating)
+        manifest.complete(.evaluating)
         if markOffline {
-            manifest.lifecycle.markOfflineFailed()
+            manifest.markOfflineFailed()
         }
     }
 

@@ -212,7 +212,7 @@ final class InterruptedSessionTests: XCTestCase {
         try await withBench { bench in
             let id = try makeSession(in: bench.vault, status: .transcribing)
             var manifest = try bench.vault.loadManifest(id: id)
-            manifest.lifecycle.complete(.transcribing)
+            manifest.complete(.transcribing)
             try bench.vault.write(manifest: &manifest)
             try PipelineTiming(whisperIncomplete: true).write(sessionURL: bench.vault.sessionURL(id: id))
             XCTAssertEqual(makeController(bench).interruptedSessionId, id)

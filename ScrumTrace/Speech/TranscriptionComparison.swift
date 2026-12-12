@@ -256,7 +256,9 @@ enum TranscriptionRunStore {
         guard let data = ExportRel.readContainedData(relative: transcriptPath(id), sessionURL: sessionURL) else { return nil }
         return try? JSONDecoder().decode(FullTranscript.self, from: data)
     }
-    static func selectPrimary(id: String, sessionURL: URL) throws -> FullTranscript {
+    static func selectPrimary(
+        id: String, sessionURL: URL, beforeReplacingPrimary: () throws -> Void = {}
+    ) throws -> FullTranscript {
         guard var transcript = loadTranscript(id: id, sessionURL: sessionURL) else {
             throw SettingsValidationError("The selected transcription result is missing from this session archive.")
         }
@@ -271,7 +273,9 @@ enum TranscriptionRunStore {
         }
         transcript.sessionId = sessionURL.lastPathComponent
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try ExportRel.writeContainedData(try encoder.encode(transcript), relative: ScrumTracePath.fullTranscript, sessionURL: sessionURL)
+        let replacement = try encoder.encode(transcript)
+        try beforeReplacingPrimary()
+        try ExportRel.writeContainedData(replacement, relative: ScrumTracePath.fullTranscript, sessionURL: sessionURL)
         try ExportRel.writeContainedData(Data(id.utf8), relative: primaryPath, sessionURL: sessionURL)
         return transcript
     }

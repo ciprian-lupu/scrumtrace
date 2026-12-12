@@ -809,7 +809,7 @@ task kept the contract pins in §1.5 and passed `scripts/test_contracts.py`.
   context window shows, as Overview does while its section is shown.
 - At 960×640 Duration, Shots, Tasks and Export sit at their minimum widths (52, 34, 46 and 56 pt, which
   fit a meeting over an hour, 99 / 99 tasks and a pack at its 35 MB cap), and Date, Context and Status
-  shrink by the same amount from their ideals (174, 184 and 172 pt). That leaves Date a 24-hour date and
+  shrink by the same amount from their ideals (176, 184 and 172 pt). That leaves Date a 24-hour date and
   time, Context *Unreadable manifest* with its symbol, and Status *Offline — needs review*, all in full.
   A 12-hour time, a long context and a narrower window truncate; Date, Context and Status cells carry
   the full text as a help tag.

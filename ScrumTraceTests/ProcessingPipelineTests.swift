@@ -358,7 +358,335 @@ final class ProcessingPipelineTests: XCTestCase {
         }
     }
 
+    // MARK: - Upload consent
+
+    @MainActor
+    func testRetryKeepsLocalExportOnlyForTheSameDestinations() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault)
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let service = try settings.addAIConnection(name: "Claude", provider: .claudeSubscription)
+            try settings.setComparisonIncluded(true, id: service.id)
+            let destination = try XCTUnwrap(settings.comparisonServiceConfigurations.first?.destination)
+            var manifest = try bench.vault.loadManifest(id: id)
+            manifest.uploadConsent = UploadConsent(
+                approved: false, approvedAt: Date(), provider: destination.provider,
+                endpoint: destination.endpoint, model: destination.model, includesClipAudio: false,
+                includesClipVideo: false, includesStills: false, destinations: [destination]
+            )
+            try bench.vault.write(manifest: &manifest)
+            let gate = LoadGate()
+            defer { gate.open() }
+            let transcriber = fakeTranscriber(gate: gate)
+            let controller = SessionController(settings: settings, vault: bench.vault, transcriber: transcriber)
+            controller.uploadConsentPromptForTesting = {
+                XCTFail("Retry must respect the prior decision to export locally")
+                return .denied
+            }
+
+            controller.retryAnalysis(sessionId: id)
+            let preparing = await waitUntil { transcriber.isPreparing && controller.canFinishLater }
+            XCTAssertTrue(preparing)
+            controller.finishLater()
+            let deferred = await waitUntil { !controller.isBusy }
+
+            XCTAssertTrue(deferred)
+            let saved = try bench.vault.loadManifest(id: id)
+            XCTAssertFalse(saved.uploadConsent.approved)
+            XCTAssertEqual(saved.uploadConsent.destinations, [destination])
+        }
+    }
+
+    @MainActor
+    private func audioUploadMessage(for id: String, in bench: Bench) throws -> String {
+        let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+        let cloud = SavedTranscriptionService(name: "Cloud", backend: .openAITranscription, isIncludedInComparison: true)
+        try settings.saveTranscriptionService(cloud, isNew: true)
+        let controller = SessionController(settings: settings, vault: bench.vault)
+        var message: String?
+        controller.presentAudioUploadConsent = { alert in
+            message = alert.informativeText
+            return false
+        }
+        controller.compareTranscriptions(sessionId: id)
+        XCTAssertFalse(controller.isBusy)
+        return try XCTUnwrap(message)
+    }
+
+    @MainActor
+    func testAudioUploadConsentDescribesAnOlderSessionOutsideTheRecentList() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault, seconds: 17)
+            var oldest = try bench.vault.loadManifest(id: id)
+            oldest.createdAt = Date(timeIntervalSince1970: 0)
+            try bench.vault.write(manifest: &oldest)
+            for _ in 0..<12 {
+                var newer = try bench.vault.createSession(product: .empty).manifest
+                newer.fixtureStatus = .completed
+                try bench.vault.write(manifest: &newer)
+            }
+            let message = try audioUploadMessage(for: id, in: bench)
+            XCTAssertTrue(message.contains("17 seconds"), message)
+        }
+    }
+
+    @MainActor
+    func testAudioUploadConsentDescribesTheTwelfthMostRecentSession() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault, seconds: 9.5)
+            var oldest = try bench.vault.loadManifest(id: id)
+            oldest.createdAt = Date(timeIntervalSince1970: 0)
+            try bench.vault.write(manifest: &oldest)
+            for _ in 0..<11 {
+                var newer = try bench.vault.createSession(product: .empty).manifest
+                newer.fixtureStatus = .completed
+                try bench.vault.write(manifest: &newer)
+            }
+            let message = try audioUploadMessage(for: id, in: bench)
+            XCTAssertTrue(message.contains("10 seconds"), message)
+        }
+    }
+
+    @MainActor
+    func testAudioUploadConsentDoesNotPresentUnknownDurationAsZero() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault)
+            var interrupted = try bench.vault.loadManifest(id: id)
+            interrupted.fixtureStatus = .recording
+            interrupted.duration = DurationPair(wallSeconds: 0, mediaSeconds: 0)
+            try bench.vault.write(manifest: &interrupted)
+
+            let message = try audioUploadMessage(for: id, in: bench)
+            XCTAssertTrue(message.contains("duration unknown"), message)
+            XCTAssertFalse(message.contains("0 seconds"))
+        }
+    }
+
+    @MainActor
+    private func sessionWithComparison(in bench: Bench, settings: AppSettings) throws -> String {
+        let id = try makeAudioSession(in: bench.vault)
+        let service = try settings.addAIConnection(name: "Claude", provider: .claudeSubscription)
+        try settings.setComparisonIncluded(true, id: service.id)
+        let destination = try XCTUnwrap(settings.comparisonServiceConfigurations.first?.destination)
+        var manifest = try bench.vault.loadManifest(id: id)
+        manifest.uploadConsent = UploadConsent(
+            approved: true, approvedAt: Date(), provider: destination.provider,
+            endpoint: destination.endpoint, model: destination.model, includesClipAudio: false,
+            includesClipVideo: false, includesStills: true, destinations: [destination]
+        )
+        manifest.fixtureStatus = .completed
+        manifest.fixtureStages = [.transcribing, .slicing, .evaluating, .synthesizing, .completed]
+        try bench.vault.write(manifest: &manifest)
+        let transcript = FullTranscript(sessionId: id, language: "en", segments: [
+            TranscriptSegment(start: 0, end: 1, text: "Replacement text", speaker: nil, words: [])
+        ])
+        try TranscriptionRunStore.saveTranscript(transcript, id: "replacement", sessionURL: bench.vault.sessionURL(id: id))
+        return id
+    }
+
+    @MainActor
+    func testManualPrimarySelectionWaitsForRetryAndFreshApproval() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            SessionController(settings: settings, vault: bench.vault).selectPrimaryTranscription(sessionId: id, runID: "replacement")
+
+            let saved = try bench.vault.loadManifest(id: id)
+            let relaunched = SessionController(settings: settings, vault: bench.vault)
+            XCTAssertTrue(saved.lifecycle.isUnfinished)
+            XCTAssertNil(relaunched.interruptedSessionId, "A reviewed transcript is not an interrupted processing run")
+            XCTAssertFalse(saved.uploadConsent.approved)
+            guard !saved.uploadConsent.approved else { return }
+
+            var asked = false
+            relaunched.uploadConsentPromptForTesting = { [weak relaunched] in
+                asked = true
+                relaunched?.finishLater()
+                return .denied
+            }
+            relaunched.retryAnalysis(sessionId: id)
+            let stopped = await waitUntil { !relaunched.isBusy }
+            XCTAssertTrue(stopped)
+            XCTAssertTrue(asked, "Retry must obtain fresh permission even with unchanged destinations")
+        }
+    }
+
+    @MainActor
+    func testDeferringRetryOnSameControllerCannotRestoreAPreviousCompletion() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            var previous = try bench.vault.loadManifest(id: id)
+            previous.uploadConsent = .denied
+            try bench.vault.write(manifest: &previous)
+            let controller = SessionController(settings: settings, vault: bench.vault, transcriber: fakeTranscriber())
+            controller.holdProcessedSessionForTesting(previous)
+            controller.selectPrimaryTranscription(sessionId: id, runID: "replacement")
+
+            controller.uploadConsentPromptForTesting = { [weak controller] in
+                controller?.finishLater()
+                return .denied
+            }
+            controller.retryAnalysis(sessionId: id)
+            let stopped = await waitUntil { !controller.isBusy }
+
+            XCTAssertTrue(stopped)
+            XCTAssertEqual(controller.processing?.outcome, .deferred)
+            let saved = try bench.vault.loadManifest(id: id)
+            XCTAssertTrue(saved.lifecycle.isUnfinished)
+            XCTAssertFalse(saved.lifecycle.isPrunable)
+        }
+    }
+
+    @MainActor
+    func testUnreadableManifestAfterPromotionNeverRestoresCachedApproval() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            let controller = SessionController(settings: settings, vault: bench.vault, transcriber: fakeTranscriber())
+            controller.holdProcessedSessionForTesting(try bench.vault.loadManifest(id: id))
+            controller.selectPrimaryTranscription(sessionId: id, runID: "replacement")
+
+            let path = bench.vault.sessionURL(id: id).appendingPathComponent(ScrumTracePath.manifest)
+            let damaged = Data("{".utf8)
+            try damaged.write(to: path)
+            // This uses the same retry path without ever contacting a provider.
+            controller.regenerateLocalExport(sessionId: id)
+            let stopped = await waitUntil { !controller.isBusy }
+
+            XCTAssertTrue(stopped)
+            XCTAssertNotNil(controller.lastError)
+            XCTAssertEqual(try Data(contentsOf: path), damaged)
+            XCTAssertNotEqual((try? bench.vault.loadManifest(id: id))?.uploadConsent.approved, true)
+        }
+    }
+
+    @MainActor
+    private func saveEarlierSpeakerEdit(_ processor: SessionProcessor, session: URL) async throws {
+        let id = session.lastPathComponent
+        let original = FullTranscript(sessionId: id, language: "en", segments: [
+            TranscriptSegment(start: 0, end: 1, text: "Old text", speaker: nil, words: [])
+        ])
+        try SpeakerTimeline.save(original, sessionURL: session)
+        _ = try await processor.updateSpeakers(sessionId: id, names: [:], reanalyze: false) { _, _ in }
+    }
+
+    @MainActor
+    func testLocalRecoveryUsesTheSelectedPrimaryAfterAnEarlierSpeakerEdit() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            let session = bench.vault.sessionURL(id: id)
+            let processor = SessionProcessor(vault: bench.vault, transcriber: fakeTranscriber())
+            try await saveEarlierSpeakerEdit(processor, session: session)
+            _ = try processor.selectPrimaryTranscription(sessionId: id, runID: "replacement")
+            XCTAssertEqual(SpeakerTimeline.load(sessionURL: session)?.segments.first?.text, "Replacement text")
+
+            try Data("{".utf8).write(to: session.appendingPathComponent(ScrumTracePath.fullTranscript))
+            _ = try await processor.process(
+                sessionId: id, pinTimes: [], configuration: localConfiguration,
+                whisperModel: WhisperTranscriber.defaultStoredModel, localOnly: true, onStatus: { _, _ in }
+            )
+            XCTAssertEqual(SpeakerTimeline.load(sessionURL: session)?.segments.first?.text, "Replacement text")
+        }
+    }
+
+    @MainActor
+    func testManualPrimarySelectionPreservesAnExplicitRefusal() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            var manifest = try bench.vault.loadManifest(id: id)
+            manifest.uploadConsent.approved = false
+            manifest.uploadConsent.includesStills = false
+            try bench.vault.write(manifest: &manifest)
+
+            let processor = SessionProcessor(vault: bench.vault, transcriber: fakeTranscriber())
+            _ = try processor.selectPrimaryTranscription(sessionId: id, runID: "replacement")
+
+            XCTAssertEqual(try bench.vault.loadManifest(id: id).uploadConsent, manifest.uploadConsent)
+        }
+    }
+
+    @MainActor
+    func testDefaultSpeechResultKeepsTheCurrentRunsApprovalAndResumes() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            var manifest = try bench.vault.loadManifest(id: id)
+            manifest.fixtureStatus = .transcribing
+            manifest.fixtureStages = []
+            try bench.vault.write(manifest: &manifest)
+
+            let processor = SessionProcessor(vault: bench.vault, transcriber: fakeTranscriber())
+            _ = try processor.selectPrimaryTranscription(sessionId: id, runID: "replacement", origin: .defaultSpeech)
+
+            let saved = try bench.vault.loadManifest(id: id)
+            XCTAssertTrue(saved.hasCompleted(.transcribing))
+            XCTAssertEqual(saved.uploadConsent, manifest.uploadConsent)
+            XCTAssertEqual(SessionController(settings: settings, vault: bench.vault).interruptedSessionId, id)
+        }
+    }
+
+    @MainActor
+    func testFailureSavingPrimaryIDCannotLeaveNewTextUnderTheOldApproval() async throws {
+        try await withBench { bench in
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let id = try sessionWithComparison(in: bench, settings: settings)
+            let session = bench.vault.sessionURL(id: id)
+            // Block only the selection marker. The transcript can still be replaced.
+            try FileManager.default.createDirectory(
+                at: session.appendingPathComponent(TranscriptionRunStore.primaryPath), withIntermediateDirectories: true
+            )
+            let processor = SessionProcessor(vault: bench.vault, transcriber: fakeTranscriber())
+            try await saveEarlierSpeakerEdit(processor, session: session)
+            XCTAssertThrowsError(try processor.selectPrimaryTranscription(sessionId: id, runID: "replacement"))
+
+            XCTAssertEqual(SpeakerTimeline.load(sessionURL: session)?.segments.first?.text, "Replacement text")
+            let saved = try bench.vault.loadManifest(id: id)
+            XCTAssertFalse(saved.uploadConsent.approved)
+            XCTAssertTrue(saved.lifecycle.isUnfinished)
+
+            try Data("{".utf8).write(to: session.appendingPathComponent(ScrumTracePath.fullTranscript))
+            _ = try await processor.process(
+                sessionId: id, pinTimes: [], configuration: localConfiguration,
+                whisperModel: WhisperTranscriber.defaultStoredModel, localOnly: true, onStatus: { _, _ in }
+            )
+            XCTAssertNotEqual(SpeakerTimeline.load(sessionURL: session)?.segments.first?.text, "Old text")
+        }
+    }
+
     // MARK: - Finish later through the controller
+
+    @MainActor
+    func testDeferringRetryOfAnInterruptedCaptureReleasesStartWithoutChangingItsSavedStatus() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault)
+            var interrupted = try bench.vault.loadManifest(id: id)
+            interrupted.fixtureStatus = .recording
+            try bench.vault.write(manifest: &interrupted)
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let profile = SavedTranscriptionService(name: "Local", backend: .whisperKit, model: "base")
+            try settings.saveTranscriptionService(profile, isNew: true)
+            try settings.selectTranscriptionService(id: profile.id)
+            let gate = LoadGate()
+            defer { gate.open() }
+            let transcriber = fakeTranscriber(gate: gate)
+            let controller = SessionController(settings: settings, vault: bench.vault, transcriber: transcriber)
+
+            controller.retryAnalysis(sessionId: id)
+            let preparing = await waitUntil { transcriber.isPreparing && controller.canFinishLater }
+            XCTAssertTrue(preparing)
+            controller.finishLater()
+            let deferred = await waitUntil { !controller.isBusy }
+
+            XCTAssertTrue(deferred)
+            XCTAssertEqual(controller.processing?.outcome, .deferred)
+            XCTAssertFalse(controller.isRecording)
+            XCTAssertTrue(controller.canChangeCaptureSettings)
+            XCTAssertEqual(try bench.vault.loadManifest(id: id).pipelineStatus, .recording)
+        }
+    }
 
     @MainActor
     func testFinishLaterDefersALaunchResumeWhileTheModelKeepsLoading() async throws {

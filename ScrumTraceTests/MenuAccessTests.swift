@@ -17,7 +17,7 @@ final class MenuAccessTests: XCTestCase {
                 XCTAssertEqual(RecordingStatusText.label(status, isActive: true), PipelineStatusOrder.label(status))
             }
             manifest.fixtureStatus = .offlineFailed
-            manifest.lifecycle.complete(.synthesizing)
+            manifest.complete(.synthesizing)
             try controller.vault.write(manifest: &manifest)
             let missing = SessionSummary(manifest: manifest, exportProbe: SessionExportProbe())
             XCTAssertEqual(RecordingStatusText.label(missing), "Needs attention")

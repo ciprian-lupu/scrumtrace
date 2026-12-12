@@ -670,20 +670,14 @@ def test_retry_failed_slices_and_pins() -> None:
     assert "fileManager.removeItem" not in abandon
     prune = vault.split("func pruneAbandonedStarts")[1].split("private static let folderStamp")[0]
     assert "pipelineStatus == .idle" in prune
-    assert "sessionMovie" in prune
-    assert "audioWav" in prune
-    assert "scrumtrace-live-" in prune
-    assert "archiveHasLiveCaptureResidue" in prune
-    assert "func archiveHasShotResidue" in prune
-    assert prune.count("if archiveHasShotResidue(session) { continue }") == 2
-    assert "ScrumTracePath.shots" in prune
-    assert "contentsOfDirectory(" in prune
-    assert "at: archive" in prune
-    assert "at: shots" in prune
+    assert "guard let manifest = matchingManifest(id: id)," in prune
     assert "shots.isEmpty" in prune
-    assert "removeAbandonedSession" in prune
-    assert "isValidSessionId" in prune
+    assert "isEmptyStartFolder(sessionURL(id: id))" in prune
+    assert "unfollowedDirectoryURL" in prune
+    assert "Self.startFolders.contains(path)" in prune
+    assert "contentsOfDirectory(" in prune
     assert "isSymbolicLink" in prune
+    assert prune.count("removeAbandonedSession(id: id)") == 1
     assert "listedSessionIds" in prune
     assert "contentsOfDirectory(atPath:" not in prune
     contracts = (ROOT / "ScrumTraceTests" / "ContractTests.swift").read_text()
@@ -1400,10 +1394,10 @@ def test_pipeline_timing_stays_in_archive() -> None:
     assert "requestTrust" not in start_rec
     assert "clock.reset()" in start_rec
     assert "captureFreeze.attach(nil)" in start_rec
-    assert "lifecycle.recordCapture(capture)" in start_rec
+    assert "local.recordCapture(capture)" in start_rec
     assert "try? vault.write" not in start_rec
-    assert start_rec.index("lifecycle.recordCapture(capture)") < start_rec.index("try vault.write(manifest: &local)")
-    assert start_rec.index("try await recorder.start(") < start_rec.index("lifecycle.recordCapture(capture)")
+    assert start_rec.index("local.recordCapture(capture)") < start_rec.index("try vault.write(manifest: &local)")
+    assert start_rec.index("try await recorder.start(") < start_rec.index("local.recordCapture(capture)")
     assert start_rec.index("try await recorder.start(") < start_rec.index("lastSessionId = created.manifest.sessionId")
     assert start_rec.index("try await recorder.start(") < start_rec.index("pinTimes = []")
     assert start_rec.index("try await recorder.start(") < start_rec.index(
@@ -1643,7 +1637,7 @@ def test_pause_privacy_and_metadata_gate() -> None:
     assert "try? vault.write" not in persist
     # Quit never leaves an interrupted recording at idle: that hid it from the launch resume and Needs attention.
     assert "pipelineStatus = .idle" not in persist
-    assert "lifecycle.recordQuit(" in persist
+    assert "local.recordQuit(" in persist
     assert "hasMedia: local.duration.mediaSeconds > 0" in persist
     lifecycle_src = (ROOT / "ScrumTrace" / "Storage" / "SessionLifecycle.swift").read_text()
     record_quit = lifecycle_src.split("func recordQuit")[1].split("// MARK: - Processing")[0]
@@ -2193,8 +2187,8 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "writtenTranscript" in repair
     assert "writeContainedData" in repair
     assert "recoveredReadableTranscript = true" in repair
-    assert "lifecycle.invalidate(from: .transcribing)" in repair
-    assert "lifecycle.begin(.transcribing)" in repair
+    assert "manifest.invalidate(from: .transcribing)" in repair
+    assert "manifest.begin(.transcribing)" in repair
     assert "manifest.tasks = []" in repair
     assert "justFinishedTranscribing || recoveredReadableTranscript" in processor
     written_before_load = processor.split("writeContainedData")[1].split("let transcript = loadTranscript")[0]
@@ -2218,28 +2212,28 @@ def test_phase45_clip_consent_and_budget() -> None:
     whisper_gate = processor.split("transcriber.isReady || !hadAudio")[1].split("let transcript = loadTranscript")[0]
     assert "transcript.sources" in whisper_gate
     assert "!transcribed.incomplete" in whisper_gate
-    assert "lifecycle.complete(.transcribing)" in whisper_gate
+    assert "manifest.complete(.transcribing)" in whisper_gate
     slicing_gate = processor.split("if !manifest.hasCompleted(.slicing)")[1].split("let needsEvaluate")[0]
     assert "hasCompleted(.transcribing)" in slicing_gate
-    assert slicing_gate.index("hasCompleted(.transcribing)") < slicing_gate.index("lifecycle.complete(.slicing)")
+    assert slicing_gate.index("hasCompleted(.transcribing)") < slicing_gate.index("manifest.complete(.slicing)")
     eval_gate = processor.split("if needsEvaluate")[1].split("await onStatus(.synthesizing")[0]
     assert "hasCompleted(.transcribing)" in eval_gate
     assert eval_gate.index("hasCompleted(.transcribing)") < eval_gate.index("uploadConsent.approved")
     incomplete = processor.split("Transcription is incomplete")[1].split("Writing AGENT_CONTEXT.md")[0]
     assert "return manifest" in incomplete
-    assert "lifecycle.begin(.transcribing)" in incomplete
+    assert "manifest.begin(.transcribing)" in incomplete
     assert "writeIncompleteHandoff" in incomplete
-    assert "lifecycle.finish(" not in incomplete
-    assert "lifecycle.complete(.synthesizing)" not in incomplete
+    assert "manifest.finish(" not in incomplete
+    assert "manifest.complete(.synthesizing)" not in incomplete
     handoff = processor.split("func writeIncompleteHandoff")[1].split("func writeExportDocuments")[0]
     assert "writeExportDocuments" in handoff
-    assert "lifecycle.finish(" not in handoff
-    assert "lifecycle.complete(.synthesizing)" not in handoff
+    assert "manifest.finish(" not in handoff
+    assert "manifest.complete(.synthesizing)" not in handoff
     assert "hasCompleted(.transcribing)" in processor.split("try requireUsableSession(sessionURL, id: sessionId)")[-1].split("Writing AGENT_CONTEXT.md")[0]
     assert "async throws -> (transcript: FullTranscript, incomplete: Bool, modelLoadSeconds: TimeInterval?)" in processor
     assert "justFinishedTranscribing" in processor
     retry_block = processor.split("if justFinishedTranscribing")[1].split("if !manifest.hasCompleted(.slicing)")[0]
-    assert "lifecycle.invalidate(from: .slicing)" in retry_block
+    assert "manifest.invalidate(from: .slicing)" in retry_block
     assert "tasks = []" in retry_block
     assert "vault.write" in retry_block
     assert "zip failed" in processor
@@ -3201,7 +3195,7 @@ def test_audit_leftovers_are_implemented() -> None:
     inside = clock.split("func isInsidePause(hostTime")[1].split("func wallSecondsLocked")[0]
     assert "max(0, CMTimeGetSeconds" in inside
     merge = snap.split("func mergeLiveCatalog")[1]
-    assert "local.lifecycle.takeStatus(from: memory.lifecycle)" in merge
+    assert "local.takeStatus(from: memory.lifecycle)" in merge
     persist_talk = shot.split("func persist()")[1].split("func startTalk()")[0]
     assert "Thread.isMainThread" in persist_talk
 
@@ -4034,7 +4028,8 @@ def test_session_lifecycle_has_one_writer():
         if path.name not in construct_allowed:
             assert not construct.search(text), (path.name, "builds a SessionLifecycle from raw fields")
     models = (ROOT / "ScrumTrace" / "Storage" / "SessionModels.swift").read_text()
-    assert "var lifecycle: SessionLifecycle" in models
+    assert "private var savedLifecycle: SessionLifecycle" in models
+    assert "var lifecycle: SessionLifecycle { savedLifecycle }" in models
     assert "var pipelineStatus: PipelineStatus { lifecycle.status }" in models
     lifecycle = (ROOT / "ScrumTrace" / "Storage" / "SessionLifecycle.swift").read_text()
     assert "private(set) var status: PipelineStatus" in lifecycle

@@ -94,7 +94,7 @@ final class SpeakerTests: XCTestCase {
             return condition()
         }
         func present(_ view: SpeakerReviewView) -> NSWindow {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view.environment(\.accessibilityEnabled, true)))
             window.isReleasedWhenClosed = false
             window.makeKeyAndOrderFront(nil)
             return window
@@ -119,9 +119,37 @@ final class SpeakerTests: XCTestCase {
         XCTAssertEqual(fromRecordings.transcriptStartedBeforeRecentReturned, true, "The requested transcript does not wait for every manifest")
         XCTAssertEqual(fromRecordings.readsOnMainThread, [], "No vault read runs on the main thread")
         XCTAssertEqual(fromRecordings.calls.first, "manifest \(older)", "The requested manifest is read before the recent list")
-        let pickerListed = await waitUntil { popUp(in: recordingsWindow.contentView)?.itemTitles == [newest, older] }
-        XCTAssertTrue(pickerListed, "The picker lists the recent sessions once they are read: \(popUp(in: recordingsWindow.contentView)?.itemTitles ?? [])")
-        XCTAssertEqual(popUp(in: recordingsWindow.contentView)?.titleOfSelectedItem, older, "The requested session stays selected")
+        // A SwiftUI picker can render without an NSPopUpButton. In that case open the actual
+        // session menu via the in-process accessibility tree and inspect its items and checkmark.
+        func sessionPicker() -> AnyObject? {
+            recordingsWindow.contentView?.accessibilityChildrenInNavigationOrder()?.first {
+                ($0 as AnyObject).accessibilityRole?() == .popUpButton && ($0 as AnyObject).isAccessibilityEnabled?() == true
+            }
+        }
+        let ready = await waitUntil {
+            if let button = popUp(in: recordingsWindow.contentView) { return button.itemTitles == [newest, older] }
+            return sessionPicker() != nil
+        }
+        XCTAssertTrue(ready, "Both sessions are available after the recent list loads")
+        if let button = popUp(in: recordingsWindow.contentView) {
+            XCTAssertEqual(button.itemTitles, [newest, older])
+            XCTAssertEqual(button.titleOfSelectedItem, older)
+        } else {
+            let picker = try XCTUnwrap(sessionPicker())
+            let tracked = expectation(description: "The session picker opens")
+            let observer = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
+                MainActor.assumeIsolated {
+                    guard let menu = note.object as? NSMenu else { return }
+                    XCTAssertEqual(menu.items.map(\.title), [newest, older])
+                    XCTAssertEqual(menu.items.filter { $0.state == .on }.map(\.title), [older])
+                    DispatchQueue.main.async { menu.cancelTracking() }
+                    tracked.fulfill()
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            XCTAssertEqual(picker.accessibilityPerformPress?(), true)
+            await fulfillment(of: [tracked], timeout: 3)
+        }
         let shown = await waitUntil { playerView(in: recordingsWindow.contentView) != nil }
         XCTAssertTrue(shown, "The requested transcript is on screen")
         XCTAssertEqual(fromRecordings.calls.filter { $0.hasPrefix("transcript") }, ["transcript \(older)"], "The list arriving reads no transcript again")
@@ -463,6 +491,34 @@ final class SpeakerTests: XCTestCase {
             try SpeakerTimeline.save(sample, sessionURL: fixture)
             try ExportRel.writeExportText(SessionBriefRenderer().render(manifest: manifest, excerpts: [:], sessionURL: fixture), relative: ScrumTracePath.sessionBrief, sessionURL: fixture)
         }
+    }
+
+    func testSpeakerEditKeepsInterruptedAnalysisResumableAndOutOfRetention() async throws {
+        let vault = SessionVault(rootURL: root.appendingPathComponent("sessions"))
+        var session = try vault.createSession(product: .empty)
+        session.manifest.fixtureStatus = .slicing
+        session.manifest.fixtureStages = [.transcribing]
+        session.manifest.createdAt = Date(timeIntervalSinceNow: -30 * 86_400)
+        try vault.write(manifest: &session.manifest)
+        var transcript = assigned()
+        transcript.sessionId = session.manifest.sessionId
+        try SpeakerTimeline.save(transcript, sessionURL: session.url)
+
+        let processor = SessionProcessor(vault: vault, transcriber: WhisperTranscriber())
+        let edited = try await processor.updateSpeakers(
+            sessionId: transcript.sessionId, names: ["room_speaker_1": "Ana"], reanalyze: false
+        ) { _, _ in }
+
+        XCTAssertEqual(edited.speakers?.first?.name, "Ana")
+        let saved = try vault.loadManifest(id: transcript.sessionId)
+        let data = try Data(contentsOf: session.url.appendingPathComponent(ScrumTracePath.exportManifest))
+        let exported = try SessionTransfer.decoder().decode(SessionManifest.self, from: data)
+        for manifest in [saved, exported] {
+            XCTAssertEqual(manifest.pipelineStatus, .slicing)
+            XCTAssertEqual(manifest.completedStages, [.transcribing])
+        }
+        vault.pruneCompletedOlderThan(days: 7)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.url.path), "Speaker edits must not authorize deletion")
     }
 
     func testNameUpdateRebuildsPackWithoutTranscribingOrProviderCall() async throws {

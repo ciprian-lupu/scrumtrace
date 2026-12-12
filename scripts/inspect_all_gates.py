@@ -31,6 +31,10 @@ NOTE = "Inspector pass is not a GATE_LOG.md PASS. Do not invent GATE_LOG.md cell
 GATE_ORDER = ["minus1", "minus0", "0", "1", "2", "3", "4", "5", "6"]
 ARTIFACT_MAP_KEYS = ("minus0", "0", "1/2", "3", "4", "5", "6")
 GATE5_KEYS = ("denied", "invalid_key", "retired_model", "evidence")
+MANUAL_CHECKS = {
+    "1/2": ("manual_video_scrub_ok", "manual_audio_scrub_ok", "ptt_temp_deleted_ok"),
+    "4": ("chrome_playback_ok",),
+}
 GATE5_SUBCOMMANDS = {
     "denied": "denied",
     "invalid_key": "invalid-key",
@@ -230,6 +234,9 @@ def validate_artifact_map(data: dict[str, Any], *, strict: bool) -> list[str]:
         if not isinstance(entry, dict):
             errors.append(f"{key}_entry_must_be_object")
             continue
+        for field in MANUAL_CHECKS.get(key, ()):
+            if field in entry and not isinstance(entry[field], bool):
+                errors.append(f"{key}_{field}_must_be_boolean")
         if key == "minus0":
             reject_unknown(entry, ARTIFACT_ENTRY_KEYS[key], key)
             require_session(entry, key)
@@ -392,9 +399,9 @@ def gate1_args_from_entry(
         "--passphrase",
         phrase,
     ]
-    video_ok = bool(entry.get("manual_video_scrub_ok", manual_video))
-    audio_ok = bool(entry.get("manual_audio_scrub_ok", manual_audio))
-    ptt = bool(entry.get("ptt_temp_deleted_ok", ptt_ok))
+    video_ok = entry.get("manual_video_scrub_ok", manual_video) is True
+    audio_ok = entry.get("manual_audio_scrub_ok", manual_audio) is True
+    ptt = entry.get("ptt_temp_deleted_ok", ptt_ok) is True
     offset = entry.get("av_offset_ms", av_offset_ms)
     if video_ok:
         args.append("--manual-video-scrub-ok")

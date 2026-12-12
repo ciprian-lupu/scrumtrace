@@ -51,23 +51,6 @@ final class MainWindowTests: XCTestCase {
         return condition()
     }
 
-    /// Distance from the top of the content area to the highest AppKit pop-up button.
-    /// SwiftUI builds no accessibility tree in-process, but Settings pickers are AppKit views.
-    @MainActor
-    private func topPopUpInset(in window: NSWindow) -> CGFloat? {
-        guard let content = window.contentView else { return nil }
-        content.layoutSubtreeIfNeeded()
-        var tops: [CGFloat] = []
-        func walk(_ view: NSView) {
-            if let popUp = view as? NSPopUpButton, !popUp.isHiddenOrHasHiddenAncestor {
-                tops.append(window.contentLayoutRect.maxY - popUp.convert(popUp.bounds, to: nil).maxY)
-            }
-            view.subviews.forEach(walk)
-        }
-        walk(content)
-        return tops.min()
-    }
-
     /// The split view between the sidebar and the detail pane: the outermost one.
     @MainActor
     private func sidebarSplitView(in window: NSWindow) -> NSSplitView? {
@@ -81,10 +64,9 @@ final class MainWindowTests: XCTestCase {
         return nil
     }
 
-    /// How far the Settings tab view (an AppKit view) sits from the sidebar's trailing edge, from the window's trailing
-    /// edge and from its bottom edge. A negative value is clipped.
+    /// Measure the Settings tabs directly. SwiftUI pickers inside them need not be AppKit subviews.
     @MainActor
-    private func settingsInsets(in window: NSWindow) -> (leading: CGFloat, trailing: CGFloat, bottom: CGFloat)? {
+    private func settingsInsets(in window: NSWindow) -> (leading: CGFloat, trailing: CGFloat, bottom: CGFloat, top: CGFloat)? {
         guard let content = window.contentView, let sidebar = sidebarSplitView(in: window)?.arrangedSubviews.first else { return nil }
         content.layoutSubtreeIfNeeded()
         var stack: [NSView] = [content]
@@ -92,7 +74,7 @@ final class MainWindowTests: XCTestCase {
             if let tabs = view as? NSTabView, !tabs.isHiddenOrHasHiddenAncestor {
                 let frame = tabs.convert(tabs.bounds, to: nil)
                 let sidebarEdge = sidebar.convert(sidebar.bounds, to: nil).maxX
-                return (frame.minX - sidebarEdge, content.bounds.width - frame.maxX, frame.minY)
+                return (frame.minX - sidebarEdge, content.bounds.width - frame.maxX, frame.minY, window.contentLayoutRect.maxY - frame.maxY)
             }
             stack.append(contentsOf: view.subviews)
         }
@@ -709,19 +691,15 @@ final class MainWindowTests: XCTestCase {
 
             // Tall enough for the banner plus Settings' own minimum height.
             window.setContentSize(NSSize(width: minimum.width, height: 800))
-            var roomy: CGFloat?
-            XCTAssertTrue(spinRunLoop(until: {
-                roomy = topPopUpInset(in: window)
-                return roomy != nil
-            }))
+            XCTAssertTrue(spinRunLoop(until: { self.settingsInsets(in: window) != nil }))
             spinRunLoop(for: 0.2)
-            let expected = try XCTUnwrap(topPopUpInset(in: window))
+            let expected = try XCTUnwrap(settingsInsets(in: window)?.top)
 
             // At the minimum the content overflows. It must lose its bottom edge, not
             // push the banner and the Settings tabs above the top of the window.
             window.setContentSize(minimum)
             spinRunLoop(for: 0.4)
-            let inset = try XCTUnwrap(topPopUpInset(in: window))
+            let inset = try XCTUnwrap(settingsInsets(in: window)?.top)
             XCTAssertEqual(inset, expected, accuracy: 1)
             XCTAssertGreaterThan(inset, 0)
         }

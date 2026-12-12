@@ -89,6 +89,18 @@ enum EvidenceValidator {
         return out
     }
 
+    /// Apply the same rule to incoming candidates and previously saved tasks at export.
+    private static func statementIssue(observed: String, stated: String, inferred: String) -> EvidenceIssue? {
+        if observed.isEmpty && stated.isEmpty {
+            return EvidenceIssue(reason: "missing observation or statement")
+        }
+        guard !inferred.isEmpty else { return nil }
+        if observed == inferred || stated == inferred {
+            return EvidenceIssue(reason: "inferred copied into observed/stated")
+        }
+        return nil
+    }
+
     static func canConfirm(
         candidate: CandidateRecord,
         slice: SliceRecord,
@@ -103,11 +115,9 @@ enum EvidenceValidator {
         if candidate.confidence < MediaBudget.keepConfidenceFloor {
             issues.append(EvidenceIssue(reason: "confidence below 0.55"))
         }
-        let inferred = normalize(candidate.inferred)
-        if !inferred.isEmpty {
-            if normalize(candidate.observed) == inferred || normalize(candidate.stated) == inferred {
-                issues.append(EvidenceIssue(reason: "inferred copied into observed/stated"))
-            }
+        if let issue = statementIssue(observed: normalize(candidate.observed), stated: normalize(candidate.stated),
+                                      inferred: normalize(candidate.inferred)) {
+            issues.append(issue)
         }
         let frames = existingPaths(candidate.frameReferences, sessionURL: sessionURL)
             .filter { !ownedByOtherAssociatedShot($0, slice: slice, shots: shots) }
@@ -415,11 +425,9 @@ enum EvidenceValidator {
                         }
                     }
                 }
-                let inferred = normalize(copy.inferred)
-                if copy.status == .confirmed, !inferred.isEmpty {
-                    if normalize(copy.observed) == inferred || normalize(copy.stated) == inferred {
-                        copy.status = .needsReview
-                    }
+                if statementIssue(observed: normalize(copy.observed), stated: normalize(copy.stated),
+                                  inferred: normalize(copy.inferred)) != nil {
+                    copy.status = .needsReview
                 }
             }
             return copy
