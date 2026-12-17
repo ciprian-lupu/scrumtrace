@@ -26,8 +26,10 @@ final class InterruptedSessionTests: XCTestCase {
     }
 
     @MainActor
-    private func makeController(_ bench: Bench) -> SessionController {
-        SessionController(settings: AppSettings(defaults: bench.defaults, keyStore: .empty), vault: bench.vault)
+    private func makeController(_ bench: Bench) async -> SessionController {
+        let controller = SessionController(settings: AppSettings(defaults: bench.defaults, keyStore: .empty), vault: bench.vault)
+        await controller.prepareForLaunch().value
+        return controller
     }
 
     private func makeSession(in vault: SessionVault, status: PipelineStatus, age: TimeInterval = 0) throws -> String {
@@ -61,10 +63,41 @@ final class InterruptedSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testConstructingAControllerDoesNotReadOrDeleteRecordingsOnTheMainThread() async throws {
+        try await withBench { bench in
+            let abandoned = try bench.vault.createSession(product: .empty)
+            _ = try makeSession(in: bench.vault, status: .transcribing)
+            let controller = SessionController(settings: AppSettings(defaults: bench.defaults, keyStore: .empty), vault: bench.vault)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: abandoned.url.path))
+            XCTAssertNil(controller.lastSessionId)
+            let launch = controller.prepareForLaunch()
+            XCTAssertFalse(controller.hudShouldShow, "A background library scan should never bring up capture controls")
+            XCTAssertFalse(controller.canChangeCaptureSettings)
+            XCTAssertFalse(controller.beginSessionTransfer())
+            await launch.value
+            XCTAssertTrue(controller.canChangeCaptureSettings)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.url.path))
+            XCTAssertEqual(controller.lastSessionId, controller.library.entries.first?.id)
+        }
+    }
+
+    @MainActor
+    func testLaunchCleanupNeverDeletesAnEmptyStartOwnedByALiveRecorder() async throws {
+        try await withBench { bench in
+            let active = try bench.vault.createSession(product: .empty)
+            AgentLog.setRecording(true, sessionId: active.manifest.sessionId)
+            defer { AgentLog.setRecording(false, sessionId: nil) }
+            XCTAssertNotNil(AgentLog.liveRecordingLock())
+            _ = await makeController(bench)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: active.url.path))
+        }
+    }
+
+    @MainActor
     func testAKilledTranscriptionIsPickedUpAtTheNextLaunch() async throws {
         try await withBench { bench in
             let stuck = try makeSession(in: bench.vault, status: .transcribing)
-            let controller = makeController(bench)
+            let controller = await makeController(bench)
             XCTAssertEqual(controller.interruptedSessionId, stuck, "Start-up notices the session the last process left mid-pipeline")
             XCTAssertEqual(controller.lastSessionId, stuck)
             XCTAssertTrue(try logRows(at: bench.log).contains { $0["event"] == "interrupted_session" && $0["status"] == "transcribing" })
@@ -88,7 +121,7 @@ final class InterruptedSessionTests: XCTestCase {
         for status in [PipelineStatus.slicing, .evaluating, .synthesizing] {
             try await withBench { bench in
                 let stuck = try makeSession(in: bench.vault, status: status)
-                let controller = makeController(bench)
+                let controller = await makeController(bench)
                 XCTAssertEqual(controller.interruptedSessionId, stuck, "\(status) resumes")
             }
         }
@@ -99,7 +132,7 @@ final class InterruptedSessionTests: XCTestCase {
         for status in [PipelineStatus.recording, .paused, .offlineFailed] {
             try await withBench { bench in
                 let unfinished = try makeSession(in: bench.vault, status: status)
-                let controller = makeController(bench)
+                let controller = await makeController(bench)
                 XCTAssertNil(controller.interruptedSessionId, "\(status) is not resumed on its own")
                 XCTAssertFalse(controller.resumeInterruptedSession())
                 XCTAssertEqual(controller.lastSessionId, unfinished)
@@ -124,12 +157,12 @@ final class InterruptedSessionTests: XCTestCase {
         }
         try await withBench { bench in
             let id = try makeSession(in: bench.vault, status: closed)
-            let controller = makeController(bench)
+            let controller = await makeController(bench)
             XCTAssertEqual(controller.interruptedSessionId, id, "The next launch finishes it without a click")
         }
         try await withBench { bench in
             let id = try makeSession(in: bench.vault, status: unclosed)
-            let controller = makeController(bench)
+            let controller = await makeController(bench)
             XCTAssertNil(controller.interruptedSessionId)
             XCTAssertEqual(controller.lastSessionId, id)
             XCTAssertTrue(controller.statusLine.contains("Retry Analysis"), "Still offered as a manual retry, never silent")
@@ -141,7 +174,7 @@ final class InterruptedSessionTests: XCTestCase {
         try await withBench { bench in
             _ = try makeSession(in: bench.vault, status: .transcribing, age: 600)
             let done = try makeSession(in: bench.vault, status: .completed)
-            let controller = makeController(bench)
+            let controller = await makeController(bench)
             XCTAssertEqual(controller.lastSessionId, done, "Only the newest recording decides")
             XCTAssertNil(controller.interruptedSessionId)
             XCTAssertFalse(controller.resumeInterruptedSession())
@@ -152,7 +185,7 @@ final class InterruptedSessionTests: XCTestCase {
     func testResumeWaitsWhenAStartIsAlreadyInFlight() async throws {
         try await withBench { bench in
             let stuck = try makeSession(in: bench.vault, status: .transcribing)
-            let controller = makeController(bench)
+            let controller = await makeController(bench)
             controller.setStartInFlightForTesting(true)
             XCTAssertFalse(controller.resumeInterruptedSession(), "Never fight a recording that is starting")
             XCTAssertEqual(controller.interruptedSessionId, stuck, "The session is still remembered for Retry Analysis")
@@ -168,13 +201,13 @@ final class InterruptedSessionTests: XCTestCase {
             let url = bench.vault.sessionURL(id: id)
             try PipelineTiming(whisperIncomplete: true).write(sessionURL: url)
             for _ in 0..<2 {
-                let controller = makeController(bench)
+                let controller = await makeController(bench)
                 XCTAssertNil(controller.interruptedSessionId)
                 XCTAssertFalse(controller.resumeInterruptedSession())
                 XCTAssertEqual(controller.statusLine, "Transcription is incomplete — Retry Analysis to try again")
             }
             XCTAssertFalse(try logRows(at: bench.log).contains { $0["event"] == "resume_interrupted" })
-            let controller = makeController(bench)
+            let controller = await makeController(bench)
             try FileManager.default.removeItem(at: url)
             controller.retryAnalysis(sessionId: id)
             let ended = await waitUntil { !controller.isBusy }
@@ -192,9 +225,8 @@ final class InterruptedSessionTests: XCTestCase {
             let transcriber = WhisperTranscriber(loadModel: { _ in
                 XCTAssertEqual(PipelineTiming.load(sessionURL: url)?.whisperIncomplete, false)
                 XCTAssertEqual(PipelineTiming.load(sessionURL: url)?.whisperWallSeconds, 42)
-                await MainActor.run {
-                    XCTAssertEqual(self.makeController(bench).interruptedSessionId, id, "A crash during this fresh pass is resumable")
-                }
+                let interrupted = await self.makeController(bench).interruptedSessionId
+                XCTAssertEqual(interrupted, id, "A crash during this fresh pass is resumable")
                 throw SettingsValidationError("Fixture unavailable model")
             })
             let processor = SessionProcessor(vault: bench.vault, transcriber: transcriber)
@@ -203,7 +235,8 @@ final class InterruptedSessionTests: XCTestCase {
                 whisperModel: "tiny", identifySpeakers: false) { _, _ in }
             XCTAssertEqual(result.pipelineStatus, .transcribing)
             XCTAssertEqual(PipelineTiming.load(sessionURL: url)?.whisperIncomplete, true)
-            XCTAssertNil(makeController(bench).interruptedSessionId, "The failed pass finished rather than crashed")
+            let relaunched = await makeController(bench)
+            XCTAssertNil(relaunched.interruptedSessionId, "The failed pass finished rather than crashed")
         }
     }
 
@@ -215,7 +248,8 @@ final class InterruptedSessionTests: XCTestCase {
             manifest.complete(.transcribing)
             try bench.vault.write(manifest: &manifest)
             try PipelineTiming(whisperIncomplete: true).write(sessionURL: bench.vault.sessionURL(id: id))
-            XCTAssertEqual(makeController(bench).interruptedSessionId, id)
+            let relaunched = await makeController(bench)
+            XCTAssertEqual(relaunched.interruptedSessionId, id)
         }
     }
 }

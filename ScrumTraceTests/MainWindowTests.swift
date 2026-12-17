@@ -865,6 +865,7 @@ final class MainWindowTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let controller = SessionController(settings: AppSettings(defaults: defaults, keyStore: .empty), vault: f.vault)
+        await controller.prepareForLaunch().value
         try await body(controller)
     }
 
@@ -997,6 +998,7 @@ final class MainWindowTests: XCTestCase {
                 recorder.record("openBrief \(id)")
                 return true
             },
+            reviewTranscriptions: { recorder.record("reviewTranscriptions \($0)") },
             retryAnalysis: { recorder.record("retryAnalysis \($0)") },
             regenerateLocalExport: { recorder.record("regenerateLocalExport \($0)") },
             copyExportPath: { folder in
@@ -1145,6 +1147,25 @@ final class MainWindowTests: XCTestCase {
                 XCTAssertTrue(single)
                 XCTAssertEqual(presenter.navigation.selectedSessionIds, [f.completed])
             }
+        }
+    }
+
+    @MainActor
+    func testReviewTranscriptionResultsFromAnOlderRecordingUsesTheClickedRow() async throws {
+        try await withRecordingsFixture { f in
+            for _ in 0..<5 { _ = try makeSession(in: f.vault, status: .completed) }
+            let recorder = CallRecorder()
+            let navigation = MainNavigation()
+            let model = makeRecordingsModel(f, navigation: navigation, recorder: recorder)
+            await model.refresh().value
+            navigation.selectedSessionId = f.unfinished
+            let action = RecordingAction.reviewTranscriptions
+            let older = try XCTUnwrap(model.entry(id: f.completed))
+            XCTAssertTrue(model.actions(for: older).contains(action))
+            XCTAssertTrue(model.perform(action, on: f.completed))
+            XCTAssertTrue(model.performOnSelection(action))
+            XCTAssertFalse(model.perform(action, on: f.corrupt))
+            XCTAssertEqual(recorder.calls, ["reviewTranscriptions \(f.completed)", "reviewTranscriptions \(f.unfinished)"])
         }
     }
 
@@ -1641,14 +1662,22 @@ final class MainWindowTests: XCTestCase {
             defer { defaults.removePersistentDomain(forName: suite) }
             let keys = SettingsKeyStore(get: { _ in "sk-test" }, contains: { _ in true }, set: { _, _ in }, remove: { _ in })
             let settings = AppSettings(defaults: defaults, keyStore: keys)
-            // A subscription service included in the analysis, so the retry asks for upload consent again: the fixture's
-            // consent names another provider. A stored API key alone selects no destination since the AI settings went
-            // subscription-only; without a destination the retry skipped the question and went on to load the speech
-            // model, holding the log session context past the end of this test.
+            // The review now follows speech. Use a reusable local transcript and a pending
+            // slice so that no speech model, real sign-in or provider is needed for this retry.
+            settings.identifySpeakers = false
+            let transcript = FullTranscript(sessionId: f.completed, language: "en", segments: [
+                TranscriptSegment(start: 0, end: 2, text: "Check the consent dialog.", speaker: nil, words: [])
+            ])
+            try SpeakerTimeline.save(transcript, sessionURL: f.vault.sessionURL(id: f.completed))
+            var pending = try f.vault.loadManifest(id: f.completed)
+            pending.duration = DurationPair(wallSeconds: 3, mediaSeconds: 3)
+            pending.invalidate(from: .slicing)
+            try f.vault.write(manifest: &pending)
             let service = try settings.addAIConnection(name: "Claude", provider: .claudeSubscription)
             try settings.setComparisonIncluded(true, id: service.id)
             XCTAssertEqual(settings.comparisonServiceConfigurations.map(\.service.id), [service.id])
             let controller = SessionController(settings: settings, vault: f.vault)
+            await controller.prepareForLaunch().value
             let folder = f.vault.sessionURL(id: f.completed)
             controller.lastSessionId = f.unfinished
             // The manifest and the folder are there when the retry starts. The window's delete removes the folder while
@@ -1765,7 +1794,8 @@ final class MainWindowTests: XCTestCase {
                 XCTAssertEqual(model.library.entries.map(\.id), [f.unfinished, f.completed, f.corrupt])
                 let completed = try XCTUnwrap(model.entry(id: f.completed))
                 let unreadable = try XCTUnwrap(model.entry(id: f.corrupt))
-                let gated: [RecordingAction] = [.retryAnalysis, .regenerateLocalExport, .delete, .reviewSpeakers, .revealArchive, .openPrivateArchiveInCodex]
+                let gated: [RecordingAction] = [.retryAnalysis, .regenerateLocalExport, .delete, .reviewTranscriptions,
+                                                .reviewSpeakers, .revealArchive, .openPrivateArchiveInCodex]
                 let handoff: [RecordingAction] = [.revealExport, .openInClaude, .openInChatGPT, .openBrief, .copyExportPath]
                 for action in gated + handoff {
                     XCTAssertTrue(model.isEnabled(action, for: completed), "idle \(action)")
@@ -2429,7 +2459,9 @@ final class MainWindowTests: XCTestCase {
                 presenter.show(section: .settings)
                 let window = try XCTUnwrap(presenter.window)
                 XCTAssertTrue(model.isPeriodicRefreshActive)
-                XCTAssertTrue(model.library.isLoading, "Opening the window on Settings scans at once for the sidebar badge")
+                XCTAssertTrue(model.library === controller.library)
+                XCTAssertFalse(model.library.isLoading, "Settings reuses the already published launch index")
+                XCTAssertEqual(model.library.entries.map(\.id), [f.unfinished, f.completed, f.corrupt])
                 let loaded = await waitUntil { model.hasLoaded && model.library.entries.count == 3 }
                 XCTAssertTrue(loaded)
                 let added = try makeSession(in: f.vault, status: .completed)
@@ -4569,13 +4601,16 @@ extension MainWindowTests {
                     ))
                 }
 
-                // Command-R reveals the selected recording's export folder.
+                // SwiftUI installs the toolbar shortcut after the table selection and focus update.
+                let table = try XCTUnwrap(recordingsTable(in: window))
+                XCTAssertTrue(window.makeFirstResponder(table))
+                spinRunLoop(for: 0.3)
+                XCTAssertTrue(recordings.isEnabled(.revealExport))
                 NSApp.sendEvent(try key("r", keyCode: 15, modifiers: .command))
                 let revealed = await waitUntil { recorder.calls == ["revealExport \(f.completed)"] }
                 XCTAssertTrue(revealed, "Command-R: \(recorder.calls)")
 
                 // Delete in the table asks first.
-                let table = try XCTUnwrap(recordingsTable(in: window))
                 XCTAssertTrue(window.makeFirstResponder(table))
                 // SwiftUI follows the first responder on its next pass.
                 spinRunLoop(for: 0.3)

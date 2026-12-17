@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "crash_ips": String(CapturePermissions.pendingCrashReportCount())
         ])
         NSApp.setActivationPolicy(.accessory)
+        let startup = controller.prepareForLaunch()
         let hud = RecordingHUDWindow(controller: controller)
         self.hud = hud
         let processingPanel = ProcessingPanelWindow(controller: controller)
@@ -80,7 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeys = HotkeyManager(controller: controller, captureFreeze: controller.captureFreeze)
         hotkeys?.register()
         MetadataSampler.requestTrust(prompt: false)
-        controller.vault.pruneCompletedOlderThan(days: controller.settings.retentionDays)
         // Open the window first so a first-run permissions window stays in front of it.
         // A Login Item launch stays in the menu bar. AppKit still handles the launch event here, so it is readable.
         if MainWindowLaunchPolicy.shouldShowOnLaunch(
@@ -92,7 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         OnboardingWindow.presentIfNeeded()
         // A previous process died while transcribing, slicing, evaluating or synthesizing: finish that recording now.
-        controller.resumeInterruptedSession()
+        Task { @MainActor [controller] in
+            await startup.value
+            controller.resumeInterruptedSession()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -233,7 +236,7 @@ final class MainWindowPresenter: NSObject, NSWindowDelegate {
         self.isWindowOnScreen = isWindowOnScreen
         self.activation = activation
         let recordings = RecordingsModel(
-            library: SessionLibrary(vault: controller.vault),
+            library: controller.library,
             navigation: navigation,
             dependencies: .live(controller: controller, startRecording: onStartRecording, isPreparingRecording: isPreparingRecording)
         )

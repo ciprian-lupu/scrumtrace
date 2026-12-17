@@ -1,23 +1,24 @@
 # What leaves your Mac
 
-ScrumTrace is a local recorder. ScrumTrace itself does not receive your meetings. You choose a BYOK provider (OpenAI-compatible, Anthropic, or Google) if you approve upload at Stop.
+Screen recordings, system audio, microphone audio and raw events are saved in the private `archive/` directory. WhisperKit and speaker identification run locally. First use may download models. The transcript glossary is stored with its project context and applied locally during manual review.
 
-## Processed only on this Mac
+## Cloud speech
 
-- Screen, system audio, and microphone in `archive/`
-- WhisperKit transcripts (`archive/full_transcript.json`)
-- Shot PNGs, events, and the master movie
-- API keys in the login Data Protection keychain
+A cloud transcription profile requires separate permission to upload audio **before** transcription. The prompt identifies the service, model, source and recording duration when known. A later choice to export locally applies to AI analysis. It cannot undo a cloud speech request.
 
-## Sent only after you tap Approve upload
+## AI analysis
 
-- Still images that fit the pack
-- Transcript excerpts around each slice
-- Window titles and **scrubbed** URLs (query and fragment stripped)
-- Shot notes and product context (app name, repo URL, tech stack)
-- For Gemini only, and only if Settings → Allow Gemini to upload clip video is on: the 720p clip (video and audio)
+Local transcription and slicing start without waiting for an AI decision. If Claude Code or Codex / ChatGPT is selected, the review shows each pending destination and the content ScrumTrace will supply through that service's CLI.
 
-Cancel / Local export only sends nothing.
+- The system instructions and user prompt include the relevant transcript excerpt, Shot notes and product context.
+- Window titles and scrubbed URLs may appear in the text.
+- Each request can include up to four JPEG stills. The AI analysis request excludes audio and video.
+
+**Local export only** declines the upload and remains in effect for the same destinations. **Approve upload** records the decision and content fingerprints in the private manifest. Retry can reuse that approval for unchanged inputs and destinations. Manual promotion of a new primary transcript revokes prior approval. Changes between preview and dispatch block the affected request.
+
+## Sharing files
+
+Review `export/` before sharing it. It can contain media clips, screenshots and, if enabled, the full transcript. Opening the private archive in Codex is a separate action with its own confirmation. It copies the full recording into the recording's shared Codex project.
 
 ## Retention
 

@@ -4,6 +4,8 @@ struct SavedProductContext: Codable, Identifiable, Equatable, Sendable {
     var id: String = UUID().uuidString
     var name: String
     var product: ProductContext = .empty
+    /// Local correction rules. Never part of the recording or provider payload.
+    var glossary: String? = nil
 
     /// A recording owns this value, not a live reference to the settings library.
     var snapshot: ProductContext {
@@ -19,6 +21,11 @@ struct ProductContextLibrary: Codable, Equatable, Sendable {
     static let defaultsKey = "scrumtrace.productContexts.v1"
     var profiles: [SavedProductContext] = []
     var selectedID: String?
+
+    func glossary(for product: ProductContext) -> String? {
+        guard let id = product.contextID else { return nil }
+        return profiles.first { $0.id == id }?.glossary
+    }
 
     var selected: SavedProductContext? { profiles.first { $0.id == selectedID } }
 

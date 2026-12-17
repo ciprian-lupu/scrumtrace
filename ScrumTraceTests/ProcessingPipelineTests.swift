@@ -48,6 +48,8 @@ final class ProcessingPipelineTests: XCTestCase {
     private func withBench(_ body: (Bench) async throws -> Void) async throws {
         let id = "ScrumTrace.ProcessingPipelineTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        // These pipeline fixtures use synthetic speech and never need to fetch diarization models.
+        AppSettings(defaults: defaults, keyStore: .empty).identifySpeakers = false
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         let log = root.appendingPathComponent("agent.jsonl")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -154,6 +156,23 @@ final class ProcessingPipelineTests: XCTestCase {
     }
 
     // MARK: - Processor events
+
+    @MainActor
+    func testPackagingStartsWithDurableSynthesisState() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault)
+            var observed: PipelineStatus?
+            let result = try await SessionProcessor(vault: bench.vault, transcriber: fakeTranscriber()).process(
+                sessionId: id, pinTimes: [1], configuration: localConfiguration, whisperModel: "base",
+                onStatus: { status, _ in
+                    if status == .synthesizing && observed == nil {
+                        observed = try? bench.vault.loadManifest(id: id).pipelineStatus
+                    }
+                })
+            XCTAssertEqual(observed, .synthesizing, "A relaunch during the export must see the active stage")
+            XCTAssertTrue(result.hasCompleted(.synthesizing))
+        }
+    }
 
     private actor SourceLoads {
         var sources: [WhisperModelSource] = []
@@ -361,6 +380,33 @@ final class ProcessingPipelineTests: XCTestCase {
     // MARK: - Upload consent
 
     @MainActor
+    func testReviewRunsAfterLocalSpeechAndSlicingAndBeforeEvaluation() async throws {
+        try await withBench { bench in
+            let id = try makeAudioSession(in: bench.vault)
+            let settings = AppSettings(defaults: bench.defaults, keyStore: .empty)
+            let service = try settings.addAIConnection(name: "Claude", provider: .claudeSubscription)
+            try settings.setComparisonIncluded(true, id: service.id)
+            let controller = SessionController(settings: settings, vault: bench.vault, transcriber: fakeTranscriber())
+            var prompted = false
+            controller.uploadConsentPromptForTesting = { [weak controller] in
+                prompted = true
+                let stored = try? bench.vault.loadManifest(id: id)
+                XCTAssertEqual(stored?.hasCompleted(.transcribing), true)
+                XCTAssertEqual(stored?.hasCompleted(.slicing), true)
+                XCTAssertEqual(stored?.hasCompleted(.evaluating), false)
+                XCTAssertFalse(stored?.uploadConsent.approved ?? true)
+                controller?.finishLater()
+                return .denied
+            }
+            controller.retryAnalysis(sessionId: id)
+            let done = await waitUntil { !controller.isBusy }
+            XCTAssertTrue(done)
+            XCTAssertTrue(prompted)
+            XCTAssertEqual(controller.processing?.outcome, .deferred)
+        }
+    }
+
+    @MainActor
     func testRetryKeepsLocalExportOnlyForTheSameDestinations() async throws {
         try await withBench { bench in
             let id = try makeAudioSession(in: bench.vault)
@@ -493,6 +539,7 @@ final class ProcessingPipelineTests: XCTestCase {
 
             let saved = try bench.vault.loadManifest(id: id)
             let relaunched = SessionController(settings: settings, vault: bench.vault)
+            await relaunched.prepareForLaunch().value
             XCTAssertTrue(saved.lifecycle.isUnfinished)
             XCTAssertNil(relaunched.interruptedSessionId, "A reviewed transcript is not an interrupted processing run")
             XCTAssertFalse(saved.uploadConsent.approved)
@@ -624,7 +671,9 @@ final class ProcessingPipelineTests: XCTestCase {
             let saved = try bench.vault.loadManifest(id: id)
             XCTAssertTrue(saved.hasCompleted(.transcribing))
             XCTAssertEqual(saved.uploadConsent, manifest.uploadConsent)
-            XCTAssertEqual(SessionController(settings: settings, vault: bench.vault).interruptedSessionId, id)
+            let relaunched = SessionController(settings: settings, vault: bench.vault)
+            await relaunched.prepareForLaunch().value
+            XCTAssertEqual(relaunched.interruptedSessionId, id)
         }
     }
 
@@ -700,6 +749,7 @@ final class ProcessingPipelineTests: XCTestCase {
             XCTAssertTrue(controller.hudShouldShow == false)
             let before = try snapshot(of: sessionURL)
 
+            await controller.prepareForLaunch().value
             XCTAssertTrue(controller.resumeInterruptedSession())
             let loading = await waitUntil { controller.processing?.current == .loadingModel }
             XCTAssertTrue(loading, "The panel reaches Loading speech model: \(String(describing: controller.processing))")

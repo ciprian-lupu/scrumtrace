@@ -7,6 +7,11 @@ final class RecordingHUDTests: XCTestCase {
 
     @MainActor
     private func withHUD(_ body: (RecordingHUDWindow, UserDefaults) throws -> Void) throws {
+        try withController { hud, defaults, _ in try body(hud, defaults) }
+    }
+
+    @MainActor
+    private func withController(_ body: (RecordingHUDWindow, UserDefaults, SessionController) throws -> Void) throws {
         let id = "ScrumTrace.RecordingHUDTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
@@ -20,7 +25,59 @@ final class RecordingHUDTests: XCTestCase {
         let hud = RecordingHUDWindow(controller: controller, defaults: defaults)
         hud.isReleasedWhenClosed = false
         defer { hud.orderOut(nil) }
-        try body(hud, defaults)
+        try body(hud, defaults, controller)
+    }
+
+    @MainActor
+    func testHUDDistinguishesAStoppedSourceFromSilenceAndShowsTheWarningEvenWhenMinified() throws {
+        try withHUD { hud, _ in
+            hud.setVisible(true)
+            let readings = RecordingAudioMeters(system: .level(0), microphone: .stopped)
+            hud.updateAudioMeters(readings)
+            let content = try XCTUnwrap(hud.contentView)
+            func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+            let meters = try XCTUnwrap(views(content).first { $0.accessibilityIdentifier() == "hud.audio" })
+            XCTAssertTrue(meters.toolTip?.contains("Microphone: No data") == true)
+            XCTAssertTrue(meters.toolTip?.contains("System: Silent") == true)
+            hud.setMinified(true)
+            hud.updateAudioMeters(readings)
+            XCTAssertFalse(meters.isHidden)
+            hud.updateAudioMeters(RecordingAudioMeters(system: .level(0.5), microphone: .muted))
+            XCTAssertTrue(meters.isHidden)
+            hud.setMinified(false)
+            hud.updateAudioMeters(RecordingAudioMeters(system: .level(0.5), microphone: .muted))
+            XCTAssertTrue(meters.toolTip?.contains("Microphone: Muted") == true)
+            XCTAssertTrue(meters.toolTip?.contains("System: -6 dB") == true)
+            content.layoutSubtreeIfNeeded()
+            let toggle = try XCTUnwrap(views(content).compactMap { $0 as? NSButton }.first { $0.toolTip == "Minify" })
+            XCTAssertLessThanOrEqual(toggle.convert(toggle.bounds, to: content).maxX, content.bounds.maxX)
+        }
+    }
+
+    @MainActor
+    func testPinMenuPersistsTypedMarkersWithoutChangingQuickPinsOrAcceptingAPausedSelection() throws {
+        try withController { hud, _, controller in
+            let session = try controller.vault.createSession(product: .empty)
+            let id = session.manifest.sessionId
+            controller.holdProcessedSessionForTesting(session.manifest)
+            controller.phase = .recording
+            hud.refresh()
+            controller.pin()
+            let content = try XCTUnwrap(hud.contentView)
+            func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+            let button = try XCTUnwrap(views(content).first { $0.accessibilityIdentifier() == "hud.pin.category" })
+            let menu = try XCTUnwrap(button.menu)
+            XCTAssertEqual(menu.items.map { $0.title }, ["Bug", "Decision", "Requirement", "Question"])
+            menu.performActionForItem(at: 1)
+            controller.phase = .paused
+            menu.performActionForItem(at: 2)
+            hud.refresh()
+            XCTAssertFalse((button as? NSButton)?.isEnabled ?? true)
+            XCTAssertEqual(controller.vault.loadPinTimes(sessionId: id).count, 2)
+            let handoff = AgentContextRenderer().render(manifest: session.manifest, sessionURL: session.url)
+            XCTAssertTrue(handoff.contains("] Decision"))
+            XCTAssertFalse(handoff.contains("] Requirement"))
+        }
     }
 
     func testScaleIsClampedToTheAllowedRange() {

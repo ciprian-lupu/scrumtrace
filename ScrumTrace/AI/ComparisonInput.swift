@@ -31,7 +31,10 @@ actor ComparisonInputCache {
     private var failures: [String: String] = [:]
     private let expected: [String: Set<String>]
 
-    init(slices: [SliceRecord]) {
+    private let reviewed: [String: String]?
+
+    init(slices: [SliceRecord], reviewed: [String: String]? = nil) {
+        self.reviewed = reviewed
         expected = Dictionary(uniqueKeysWithValues: slices.map {
             ($0.sliceId, Set($0.serviceEvaluations.compactMap(\.inputFingerprint)))
         })
@@ -42,7 +45,8 @@ actor ComparisonInputCache {
         let digest = try input.fingerprint()
         let sliceID = request.slice.sliceId
         let previous = expected[sliceID] ?? []
-        guard previous.isEmpty || previous == [digest],
+        guard reviewed == nil || reviewed?[sliceID] == digest,
+              previous.isEmpty || previous == [digest],
               fingerprints[sliceID] == nil || fingerprints[sliceID] == digest else {
             failures[sliceID] = "comparison_input_changed"
             throw ComparisonInputError.changed

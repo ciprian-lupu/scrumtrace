@@ -102,8 +102,10 @@ final class RecordingHUDWindow: NSPanel {
     private let wallLabel = HUDLabel(size: 9, weight: .medium, alpha: 0.45)
     private let statusLabel = HUDLabel(size: 11, weight: .medium, alpha: 0.9, compressible: true)
     private let divider = NSBox()
+    private let meterView = HUDMeterView(frame: .zero)
     private let shotButton = HUDTextButton(title: "Shot")
     private let pinButton = HUDTextButton(title: "Pin")
+    private let pinCategoryButton = HUDSymbolButton(symbol: "chevron.down", help: "Pin with category")
     private let pauseButton = HUDTextButton(title: "Pause")
     private let stopButton = HUDTextButton(title: "Stop")
     private let allMuteButton = HUDTextButton(title: "Mute all")
@@ -118,7 +120,7 @@ final class RecordingHUDWindow: NSPanel {
     private var expandedFrame: NSRect
     private var isApplyingFrame = false
 
-    init(controller: SessionController, defaults: UserDefaults = .standard) {
+    init(controller: SessionController, defaults: UserDefaults = AppStoragePaths.defaults) {
         self.controller = controller
         self.defaults = defaults
         self.expandedFrame = NSRect(origin: .zero, size: RecordingHUDLayout.baseSize)
@@ -178,6 +180,13 @@ final class RecordingHUDWindow: NSPanel {
         }
     }
 
+    func updateAudioMeters(_ values: RecordingAudioMeters) {
+        let warning = values.system == .stopped || values.microphone == .stopped
+        meterView.isHidden = controller.isBusy || controller.startInFlight || (isMinified && !warning)
+        if !meterView.isHidden { meterView.show(values) }
+        if isMinified { fitMinifiedWidth() }
+    }
+
     func refresh() {
         let gatePaused = controller.captureState == .paused
         let isLiveRecording = controller.phase == .recording && !gatePaused
@@ -211,6 +220,7 @@ final class RecordingHUDWindow: NSPanel {
         divider.isHidden = isMinified
         shotButton.isHidden = !controls
         pinButton.isHidden = !controls
+        pinCategoryButton.isHidden = !controls
         pauseButton.isHidden = !controls
         stopButton.isHidden = !controls
         allMuteButton.isHidden = busy || starting
@@ -234,12 +244,11 @@ final class RecordingHUDWindow: NSPanel {
         expandButton.isHidden = !isMinified
         shotButton.isEnabled = controller.captureState.allowsNewCapture
         pinButton.isEnabled = controller.captureState.allowsNewCapture
+        pinCategoryButton.isEnabled = pinButton.isEnabled
         pauseButton.setLabel(gatePaused ? "Resume" : "Pause")
         pauseButton.isEnabled = !gatePaused || controller.canResumeFromPause
         stopButton.isEnabled = true
-        if isMinified {
-            fitMinifiedWidth()
-        }
+        updateAudioMeters(controller.audioMeters)
     }
 
     // MARK: Minify / expand
@@ -330,6 +339,7 @@ final class RecordingHUDWindow: NSPanel {
         statusLabel.apply(scale: next)
         shotButton.apply(scale: next)
         pinButton.apply(scale: next)
+        pinCategoryButton.apply(scale: next)
         pauseButton.apply(scale: next)
         stopButton.apply(scale: next)
         allMuteButton.apply(scale: next)
@@ -338,7 +348,8 @@ final class RecordingHUDWindow: NSPanel {
         expandButton.apply(scale: next)
         dot.apply(scale: next)
         dividerHeight?.constant = 16 * next
-        stack.spacing = 10 * next
+        meterView.scale = next
+        stack.spacing = 7 * next
         stack.edgeInsets = NSEdgeInsets(top: 8 * next, left: 14 * next, bottom: 8 * next, right: 14 * next)
         visual.layer?.cornerRadius = 22 * next
     }
@@ -358,7 +369,7 @@ final class RecordingHUDWindow: NSPanel {
 
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = 10
+        stack.spacing = 7
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -373,6 +384,17 @@ final class RecordingHUDWindow: NSPanel {
         shotButton.action = #selector(shotClicked)
         pinButton.target = self
         pinButton.action = #selector(pinClicked)
+        pinCategoryButton.setAccessibilityIdentifier("hud.pin.category")
+        pinCategoryButton.target = self
+        pinCategoryButton.action = #selector(showPinCategories)
+        let categories = NSMenu(title: "Pin with category")
+        categories.autoenablesItems = false
+        for category in PinCategory.allCases {
+            let item = categories.addItem(withTitle: category.title, action: #selector(categoryClicked(_:)), keyEquivalent: "")
+            item.representedObject = category
+            item.target = self
+        }
+        pinCategoryButton.menu = categories
         pauseButton.target = self
         pauseButton.action = #selector(pauseClicked)
         allMuteButton.target = self
@@ -391,9 +413,16 @@ final class RecordingHUDWindow: NSPanel {
         stack.addArrangedSubview(dot)
         stack.addArrangedSubview(mediaLabel)
         stack.addArrangedSubview(wallLabel)
+        meterView.setAccessibilityIdentifier("hud.audio")
+        meterView.setAccessibilityElement(true)
+        meterView.setAccessibilityRole(.staticText)
+        meterView.setAccessibilityLabel("Recording audio")
+        meterView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        stack.addArrangedSubview(meterView)
         stack.addArrangedSubview(divider)
         stack.addArrangedSubview(shotButton)
         stack.addArrangedSubview(pinButton)
+        stack.addArrangedSubview(pinCategoryButton)
         stack.addArrangedSubview(allMuteButton)
         stack.addArrangedSubview(micMuteButton)
         stack.addArrangedSubview(pauseButton)
@@ -433,6 +462,16 @@ final class RecordingHUDWindow: NSPanel {
     @objc private func pinClicked() {
         AgentLog.event("hud_pin", [:])
         controller.pin()
+    }
+
+    @objc private func showPinCategories() {
+        guard controller.captureState.allowsNewCapture else { return }
+        pinCategoryButton.menu?.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: pinCategoryButton)
+    }
+
+    @objc private func categoryClicked(_ sender: NSMenuItem) {
+        guard let category = sender.representedObject as? PinCategory else { return }
+        controller.pin(category: category)
     }
 
     @objc private func allMuteClicked() { controller.toggleAllAudioMute(); refresh() }
@@ -601,6 +640,64 @@ private final class HUDSymbolButton: NSButton {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+}
+
+/// Two rows on a -60 to 0 dBFS scale. A stalled stream also gets a text warning,
+/// including in the compact HUD. No samples or level history are kept here.
+private final class HUDMeterView: NSView {
+    private var readings = RecordingAudioMeters()
+    var scale: CGFloat = 1 {
+        didSet { invalidateIntrinsicContentSize(); needsDisplay = true }
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: 92 * scale, height: 30 * scale) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(_ values: RecordingAudioMeters) {
+        guard toolTip == nil || readings.system != values.system || readings.microphone != values.microphone else { return }
+        readings = values
+        let status = "System: \(label(values.system))\nMicrophone: \(label(values.microphone))"
+        if status != toolTip {
+            toolTip = status
+            setAccessibilityValue(status)
+        }
+        needsDisplay = true
+    }
+
+    private func label(_ value: AudioMeterReading) -> String {
+        switch value {
+        case .level(let peak): return peak > 0 ? "\(Int((20 * log10(peak)).rounded())) dBFS" : "Silent"
+        case .waiting: return "Waiting"
+        case .stopped: return "No data"
+        case .paused: return "Paused"
+        case .muted: return "Muted"
+        case .disabled: return "Off"
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawRow("System", readings.system, y: 22 * scale)
+        drawRow("Mic", readings.microphone, y: 8 * scale)
+    }
+
+    private func drawRow(_ title: String, _ reading: AudioMeterReading, y: CGFloat) {
+        let font = NSFont.systemFont(ofSize: 10 * scale, weight: .semibold)
+        let ink = reading == .stopped ? NSColor.systemOrange : NSColor.white.withAlphaComponent(0.9)
+        let style: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
+        let top = y - 6 * scale
+        title.draw(at: NSPoint(x: 0, y: top), withAttributes: style)
+        guard case .level(let peak) = reading else {
+            label(reading).draw(at: NSPoint(x: 42 * scale, y: top), withAttributes: style)
+            return
+        }
+        let fraction = peak > 0 ? max(0, 1 + log10(peak) / 3) : 0
+        for index in 0..<10 {
+            let frame = NSRect(x: (42 + CGFloat(index) * 5) * scale, y: y - 3 * scale,
+                               width: 3.5 * scale, height: 6 * scale)
+            let active = index >= 9 ? NSColor.systemOrange : NSColor.systemGreen
+            (Float(index) < 10 * fraction ? active : NSColor.white.withAlphaComponent(0.22)).setFill()
+            NSBezierPath(roundedRect: frame, xRadius: scale, yRadius: scale).fill()
+        }
+    }
 }
 
 private final class HUDPulseDot: NSView {

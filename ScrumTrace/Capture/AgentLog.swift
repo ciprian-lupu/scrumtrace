@@ -12,6 +12,7 @@ enum AgentLog {
     private static let runID = UUID().uuidString.lowercased()
     static var currentRunID: String { runID }
     private static var activeSessionID: String?
+    private static let pathLock = NSLock()
     private static var testFileURL: URL?
     private static let forbiddenCanonicalKeys: Set<String> = [
         "title", "windowtitle", "url", "note", "transcript",
@@ -21,12 +22,13 @@ enum AgentLog {
     private static let permittedCanonicalKeys: Set<String> = ["hasurl"]
 
     static var directoryURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let file = pathLock.withLock({ testFileURL }) { return file.deletingLastPathComponent() }
+        return (AppStoragePaths.testDirectory ?? FileManager.default.homeDirectoryForCurrentUser)
             .appendingPathComponent("Library/Logs/\(directoryName)", isDirectory: true)
     }
 
     static var fileURL: URL {
-        if let testFileURL {
+        if let testFileURL = pathLock.withLock({ testFileURL }) {
             return testFileURL
         }
         return directoryURL.appendingPathComponent("agent.jsonl")
@@ -137,7 +139,7 @@ enum AgentLog {
 
     static func setFileURLForTesting(_ url: URL?) {
         queue.sync {
-            testFileURL = url
+            pathLock.withLock { testFileURL = url }
         }
     }
 

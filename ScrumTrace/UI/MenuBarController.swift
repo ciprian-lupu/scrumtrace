@@ -122,6 +122,7 @@ final class MenuBarController: NSObject {
             controller.settings.captureSummary
         ].joined(separator: "|")
         if signature != lastMenuSignature && !isMenuOpen {
+            if controller.activeSessionId != nil { controller.library.refresh() }
             lastMenuSignature = signature
             rebuild()
         }
@@ -236,7 +237,7 @@ final class MenuBarController: NSObject {
             menu.addItem(fix)
         }
         menu.addItem(.separator())
-        let sessions = controller.vault.recentSessions(limit: 5)
+        let sessions = controller.library.entries.lazy.compactMap(\.summary).prefix(5)
         let last = NSMenuItem(title: "Last recording", action: nil, keyEquivalent: "")
         last.isEnabled = controller.lastSessionId != nil
         last.submenu = recordingMenu(sessionId: controller.lastSessionId, isLast: true)
@@ -244,17 +245,15 @@ final class MenuBarController: NSObject {
 
         let recent = NSMenuItem(title: "Recent recordings", action: nil, keyEquivalent: "")
         let recentMenu = makeSubmenu()
-        if sessions.isEmpty {
-            let empty = NSMenuItem(title: "No recordings yet", action: nil, keyEquivalent: "")
+        if controller.library.isLoading || sessions.isEmpty {
+            let title = controller.library.isLoading ? "Checking recordings…" : "No recordings yet"
+            let empty = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             empty.isEnabled = false
             recentMenu.addItem(empty)
         } else {
             for session in sessions {
                 let isActive = (controller.isRecording || controller.isBusy) && controller.activeSessionId == session.sessionId
-                let probe = session.pipelineStatus == .offlineFailed
-                    ? SessionExportProbe.probe(sessionURL: controller.vault.sessionURL(id: session.sessionId)) : SessionExportProbe()
-                let recording = NSMenuItem(title: Self.recordingLabel(session, isActive: isActive,
-                    exportReady: session.lifecycle.isExportReady(ArchiveFacts(probe))), action: nil, keyEquivalent: "")
+                let recording = NSMenuItem(title: Self.recordingLabel(session, isActive: isActive), action: nil, keyEquivalent: "")
                 recording.submenu = recordingMenu(sessionId: session.sessionId, isLast: false)
                 recentMenu.addItem(recording)
             }
@@ -294,12 +293,12 @@ final class MenuBarController: NSObject {
     }
 
     /// Dates, duration and pipeline state come from manifest metadata only.
-    static func recordingLabel(_ session: SessionManifest, isActive: Bool = false, exportReady: Bool = false) -> String {
+    static func recordingLabel(_ session: SessionSummary, isActive: Bool = false) -> String {
         let date = DateFormatter.localizedString(from: session.createdAt, dateStyle: .short, timeStyle: .short)
-        let seconds = session.duration.mediaSeconds
+        let seconds = session.mediaSeconds
         let duration = seconds.isFinite && seconds >= 0 && seconds < Double(Int.max) / 2
             ? SessionController.clock(seconds) : "—"
-        return "\(date) · \(duration) · \(RecordingStatusText.label(session.pipelineStatus, isActive: isActive, exportReady: exportReady))"
+        return "\(date) · \(duration) · \(RecordingStatusText.label(session, isActive: isActive))"
     }
 
     private func recordingMenu(sessionId: String?, isLast: Bool) -> NSMenu {
@@ -310,7 +309,7 @@ final class MenuBarController: NSObject {
             submenu.addItem(empty)
             return submenu
         }
-        if isLast, let session = try? controller.vault.loadManifest(id: sessionId) {
+        if isLast, let session = controller.library.entries.first(where: { $0.id == sessionId })?.summary {
             let summary = NSMenuItem(title: Self.recordingLabel(session), action: nil, keyEquivalent: "")
             summary.isEnabled = false
             submenu.addItem(summary)
@@ -719,7 +718,7 @@ final class MenuBarController: NSObject {
     }
     @objc private func quit() {
         AgentLog.event("menu_quit", ["busy": controller.isBusy ? "1" : "0"])
-        if controller.isBusy, !Self.confirmQuitWhileProcessing(statusLine: controller.statusLine) {
+        if controller.isBusy, !controller.isCheckingRecordings, !Self.confirmQuitWhileProcessing(statusLine: controller.statusLine) {
             AgentLog.event("menu_quit_cancelled", [:])
             return
         }
@@ -786,6 +785,7 @@ extension MenuBarController: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         // Refresh in the same menu before tracking begins. Replacing the status
         // item's menu while it is open dismisses recording/diagnostic submenus.
+        controller.library.refresh()
         rebuild()
         isMenuOpen = true
     }

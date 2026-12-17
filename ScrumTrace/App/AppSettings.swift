@@ -254,7 +254,7 @@ final class AppSettings: ObservableObject {
         contextLibrary.selected?.snapshot ?? .empty
     }
 
-    init(defaults: UserDefaults = .standard, keyStore: SettingsKeyStore = .live) {
+    init(defaults: UserDefaults = AppStoragePaths.defaults, keyStore: SettingsKeyStore = AppStoragePaths.isTesting ? .empty : .live) {
         self.defaults = defaults
         self.keyStore = keyStore
         let storedProvider = defaults.string(forKey: Keys.provider).flatMap(AIProviderKind.init(rawValue:))
@@ -369,6 +369,7 @@ final class AppSettings: ObservableObject {
         guard !contextLibrary.profiles.contains(where: {
             $0.id != profile.id && $0.name.compare(profile.name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
         }) else { throw SettingsValidationError("A context with this name already exists. Choose a different name.") }
+        if let glossary = profile.glossary { _ = try TranscriptGlossary(glossary) }
         profile.product.appName = profile.product.appName.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.product.repoURL = profile.product.repoURL.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.product.techStack = profile.product.techStack.trimmingCharacters(in: .whitespacesAndNewlines)

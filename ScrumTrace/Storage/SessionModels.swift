@@ -3744,6 +3744,8 @@ struct UploadConsent: Codable, Sendable, Hashable {
     var includesClipVideo: Bool
     var includesStills: Bool
     var destinations: [UploadDestination] = []
+    /// Approved, canonical payloads by slice. No text or image content is persisted here.
+    var reviewedInputs: [String: String]?
 
     init(approved: Bool, approvedAt: Date?, provider: String, endpoint: String, model: String, includesClipAudio: Bool, includesClipVideo: Bool, includesStills: Bool, destinations: [UploadDestination] = []) {
         self.approved = approved; self.approvedAt = approvedAt; self.provider = provider; self.endpoint = endpoint
@@ -3761,6 +3763,7 @@ struct UploadConsent: Codable, Sendable, Hashable {
         case includesClipVideo = "includes_clip_video"
         case includesStills = "includes_stills"
         case destinations
+        case reviewedInputs = "reviewed_inputs"
     }
 
     static let denied = UploadConsent(
@@ -3824,6 +3827,7 @@ extension UploadConsent {
             ?? includesClipAudio
         includesStills = try container.decode(Bool.self, forKey: .includesStills)
         destinations = try container.decodeIfPresent([UploadDestination].self, forKey: .destinations) ?? []
+        reviewedInputs = try container.decodeIfPresent([String: String].self, forKey: .reviewedInputs)
     }
 
     func needsReprompt(destinations proposed: [UploadDestination]) -> Bool {

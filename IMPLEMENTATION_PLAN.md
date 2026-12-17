@@ -64,8 +64,8 @@ We do not claim that “uploading a zip to any AI understands video and images�
 | **D11** | Pluggable engine, honest capabilities | `AIProviderProtocol` is the internal contract. Each installed backend declares `accepts_text`, `accepts_images`, `accepts_video`. Do not strip media silently to make a call succeed. **MVP validates one backend** (OpenAI-compatible). Anthropic/Google adapters may ship, but retired model IDs are forbidden. |
 | **D12** | Async metadata sampler | AX queries on a background queue, 200 ms timeout; never freeze the HUD. |
 | **D13** | Untrusted content demarcation | Meeting speech, OCR, and on-screen text go in `<untrusted_meeting_data>`. That does **not** replace HTML escaping in `SESSION_BRIEF.html`. |
-| **D14** | Resumable pipeline | Stages recorded on the canonical manifest. Retry analysis reuses the **same upload consent**. |
-| **D15** | Explicit upload consent | Before the first byte of captured media or transcript goes to a network provider: show destination (provider, endpoint, model) and what will be sent (stills, clip audio). No consent → no upload. Keychain storage is not consent. |
+| **D14** | Resumable pipeline | Stages recorded on the canonical manifest. Retry analysis can reuse approval for identical destinations and reviewed inputs. |
+| **D15** | Explicit upload consent | Before the first byte of captured media or transcript goes to a network provider: show the destinations, actual prompts and JPEGs. Cloud speech requires separate prior audio approval. No consent → no upload. Keychain storage is not consent. |
 
 ---
 
@@ -226,9 +226,9 @@ Zip is built from an **explicit allow-list** of paths under `export/`, never by 
 - Save writes `archive/shots/NNN.png`, `archive/shots/NNN.annotated.png`, `archive/shots/NNN.json`.
 - If Pause happens with the window open: freeze on the already captured bitmap; disable Hold-to-Talk; Save still allowed.
 
-### 3. Upload consent sheet (before evaluate)
-- Copy: destination provider, endpoint, model; “stills and clip audio will leave this Mac”.
-- Approve / Cancel. Stored on the canonical manifest. Retry Analysis does not re-prompt unless destination or payload kind changed.
+### 3. Upload consent sheet (before evaluation)
+- Complete local speech and slicing, then preview pending text and JPEG inputs for each subscription destination. Cloud transcription asks separately before sending audio.
+- **Local export only** is the default. **Approve upload** binds approval to the destinations and SHA-256 fingerprints of the reviewed payloads. Retry honors a refusal for unchanged destinations and rechecks approvals against pending payloads.
 
 ---
 

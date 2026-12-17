@@ -17,6 +17,24 @@ enum SessionVaultError: LocalizedError {
     }
 }
 
+/// Automatic maintenance is opt-in. A normal library refresh must be read-only.
+struct SessionCleanup: Sendable {
+    let cutoff: Date?
+    let pruneAbandonedStarts: Bool
+
+    init(retentionDays: Int, pruneAbandonedStarts: Bool) {
+        cutoff = retentionDays > 0 ? Date().addingTimeInterval(-Double(retentionDays) * 86_400) : nil
+        self.pruneAbandonedStarts = pruneAbandonedStarts
+    }
+}
+
+/// Only these explicit choices may pass from the private event stream into a handoff.
+enum PinCategory: String, CaseIterable {
+    case bug, decision, requirement, question
+
+    var title: String { rawValue.capitalized }
+}
+
 /// Folder + manifest manager. `session.manifest.json` is the single source of truth.
 final class SessionVault: @unchecked Sendable {
     let rootURL: URL
@@ -26,7 +44,7 @@ final class SessionVault: @unchecked Sendable {
     private let decoder: JSONDecoder
 
     init(rootURL: URL? = nil, fileManager: FileManager = .default) {
-        let movies = fileManager.urls(for: .moviesDirectory, in: .userDomainMask).first
+        let movies = AppStoragePaths.testDirectory ?? fileManager.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Movies")
         self.rootURL = rootURL
             ?? movies.appendingPathComponent("ScrumTrace/sessions", isDirectory: true)
@@ -297,6 +315,14 @@ final class SessionVault: @unchecked Sendable {
         }
     }
 
+    func categorizedPins(sessionId: String) -> [(time: TimeInterval, category: PinCategory)] {
+        events(sessionId: sessionId).compactMap { event in
+            guard event.kind == .pin, event.tMedia >= 0, event.tMedia < Double(Int.max),
+                  let value = event.payload["category"], let category = PinCategory(rawValue: value) else { return nil }
+            return (event.tMedia, category)
+        }
+    }
+
     /// Finish-Shot sidecars can land while Whisper is running, after the
     /// processor's initial catalog load. Catalog write can also fail after
     /// the PNG and JSON are on disk (D7).
@@ -480,16 +506,7 @@ final class SessionVault: @unchecked Sendable {
     /// and unfinished sessions are retained regardless of age.
     func pruneCompletedOlderThan(days: Int) {
         guard days > 0 else { return }
-        let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
-        // Retention covers the entire vault. Read one manifest at a time, independently
-        // of the size and ordering of the Recent recordings list.
-        for id in listedSessionIds() {
-            guard let manifest = matchingManifest(id: id),
-                  manifest.createdAt < cutoff else { continue }
-            if let imported = manifest.importOrigin?.importedAt, imported >= cutoff { continue }
-            guard isCompleteForRetention(manifest) else { continue }
-            removeAbandonedSession(id: id)
-        }
+        prune(using: SessionCleanup(retentionDays: days, pruneAbandonedStarts: false))
     }
 
     private func isCompleteForRetention(_ manifest: SessionManifest) -> Bool {
@@ -525,13 +542,36 @@ final class SessionVault: @unchecked Sendable {
     /// Only a readable, empty Start may be discarded automatically. An evidence-only
     /// import can still have a recoverable export without a movie, WAV or original Shot.
     func pruneAbandonedStarts() {
-        for id in listedSessionIds() {
-            guard let manifest = matchingManifest(id: id),
-                  manifest.pipelineStatus == .idle,
-                  manifest.duration.mediaSeconds == 0,
-                  manifest.shots.isEmpty,
-                  isEmptyStartFolder(sessionURL(id: id)) else { continue }
-            removeAbandonedSession(id: id)
+        prune(using: SessionCleanup(retentionDays: 0, pruneAbandonedStarts: true))
+    }
+
+    private func prune(using cleanup: SessionCleanup) {
+        _ = scanSessionIndex(reusing: .beforeFirstScan, cleanup: cleanup) { vault, id in
+            try vault.loadManifest(id: id)
+        }
+    }
+
+    /// Cached summaries only nominate candidates. Read their manifests again and
+    /// apply every rule to the current data before a lock- and identity-checked delete.
+    func pruneIndexedSession(_ row: SessionSummary, stamp: SessionManifestStamp, cleanup: SessionCleanup) -> Bool {
+        let abandoned = cleanup.pruneAbandonedStarts && row.pipelineStatus == .idle
+            && row.mediaSeconds == 0 && row.shotCount == 0
+        let expired = row.pipelineStatus == .completed && cleanup.cutoff.map { row.createdAt < $0 } == true
+        let id = row.sessionId
+        guard abandoned || expired, let manifest = matchingManifest(id: id) else { return false }
+        if abandoned {
+            guard manifest.pipelineStatus == .idle, manifest.duration.mediaSeconds == 0,
+                  manifest.shots.isEmpty, isEmptyStartFolder(sessionURL(id: id)) else { return false }
+        } else {
+            guard let cutoff = cleanup.cutoff, manifest.createdAt < cutoff,
+                  (manifest.importOrigin?.importedAt ?? .distantPast) < cutoff,
+                  isCompleteForRetention(manifest) else { return false }
+        }
+        do {
+            try deleteSession(id: id, expectedStamp: stamp)
+            return true
+        } catch {
+            return false
         }
     }
 
