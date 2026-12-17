@@ -235,7 +235,7 @@ struct SessionTransfer {
         if scope == .evidence {
             // A projection's paths are export-relative. Keep that coordinate system; the existing
             // ExportRel accessor resolves it. Full reprocessing is disabled for evidence-only imports.
-            manifest.lifecycle.clearAllStages()
+            manifest.clearAllStages()
         }
         try write(try Self.encoder().encode(manifest), to: ScrumTracePath.manifest, in: stage, replace: true)
         try updateTranscriptID(in: stage, id: localID)
@@ -283,9 +283,9 @@ struct SessionTransfer {
         manifest.importOrigin?.retranscribed = retranscribe
         manifest.tasks = []
         if retranscribe {
-            manifest.lifecycle.clearAllStages()
+            manifest.clearAllStages()
         } else {
-            manifest.lifecycle.invalidate(from: .evaluating)
+            manifest.invalidate(from: .evaluating)
         }
         for i in manifest.slices.indices {
             manifest.slices[i].analysisStatus = .pending
@@ -299,7 +299,7 @@ struct SessionTransfer {
                 }
             }
         }
-        manifest.lifecycle.begin(manifest.hasCompleted(.transcribing) ? .evaluating : .transcribing)
+        manifest.begin(manifest.hasCompleted(.transcribing) ? .evaluating : .transcribing)
         try write(try Self.encoder().encode(manifest), to: ScrumTracePath.manifest, in: stage, replace: true)
         try updateTranscriptID(in: stage, id: localID)
         try SessionTransferReviewReport.writeIfItFits(manifest: manifest, sessionURL: stage)

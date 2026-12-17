@@ -854,6 +854,32 @@ final class ContractTests: XCTestCase {
         )
     }
 
+    func testPruneAbandonedStartsKeepsIdleSessionWithRecoverableExport() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("st-prune-export-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = SessionVault(rootURL: root)
+        let session = try vault.createSession(product: .empty)
+        let evidence = session.url.appendingPathComponent(ScrumTracePath.exportShots + "/001.jpg")
+        try Data("evidence".utf8).write(to: evidence)
+
+        vault.pruneAbandonedStarts()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: evidence.path), "Idle does not imply empty")
+    }
+
+    func testPruneAbandonedStartsKeepsFolderWithMismatchedManifest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("st-prune-copy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = SessionVault(rootURL: root)
+        let session = try vault.createSession(product: .empty)
+        let copy = vault.sessionURL(id: "backup")
+        try FileManager.default.copyItem(at: session.url, to: copy)
+
+        vault.pruneAbandonedStarts()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path), "Only the original can be identified as an abandoned Start")
+    }
+
     func testPruneAbandonedStartsDeletesEmptyIdleSession() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "st-prune-empty-\(UUID().uuidString)"
@@ -864,6 +890,40 @@ final class ContractTests: XCTestCase {
         let session = vault.sessionURL(id: created.manifest.sessionId)
         vault.pruneAbandonedStarts()
         XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+    }
+
+    func testRetentionReachesExpiredSessionInLibraryOf499() throws {
+        try assertRetentionReachesOldestSession(recentCount: 498)
+    }
+
+    func testRetentionReachesExpiredSessionInLibraryOf500() throws {
+        try assertRetentionReachesOldestSession(recentCount: 499)
+    }
+
+    func testRetentionReachesExpiredSessionBeyondFiveHundredRecentOnes() throws {
+        try assertRetentionReachesOldestSession(recentCount: 500)
+    }
+
+    private func assertRetentionReachesOldestSession(recentCount: Int) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("st-retention-many-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = SessionVault(rootURL: root)
+        var expired = try vault.createSession(product: .empty)
+        expired.manifest.createdAt = Date(timeIntervalSinceNow: -90 * 86_400)
+        expired.manifest.fixtureStatus = .completed
+        expired.manifest.fixtureStages = [.transcribing, .slicing, .evaluating, .synthesizing, .completed]
+        try vault.write(manifest: &expired.manifest)
+        for index in 0..<recentCount {
+            var recent = SessionManifest.makeNew(sessionId: "recent-\(index)", product: .empty)
+            recent.fixtureStatus = .transcribing
+            try vault.write(manifest: &recent)
+        }
+        XCTAssertEqual(vault.listedSessionIds().count, recentCount + 1)
+
+        vault.pruneCompletedOlderThan(days: 7)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expired.url.path))
+        XCTAssertEqual(vault.listedSessionIds().count, recentCount)
     }
 
     func testRetentionPrunesOnlyCompletedSessions() throws {
@@ -877,6 +937,7 @@ final class ContractTests: XCTestCase {
         var completedManifest = completed.manifest
         completedManifest.createdAt = Date().addingTimeInterval(-3 * 86_400)
         completedManifest.fixtureStatus = .completed
+        completedManifest.fixtureStages = [.transcribing, .slicing, .evaluating, .synthesizing, .completed]
         try vault.write(manifest: &completedManifest)
 
         let retryable = try vault.createSession(product: .empty)
@@ -1423,6 +1484,43 @@ final class ContractTests: XCTestCase {
         )
         XCTAssertFalse(grab.contains { $0.reason == "no valid frame_references on disk" })
         XCTAssertFalse(grab.contains { $0.reason == "frame_references outside this slice window" })
+    }
+
+    func testInferenceAloneCannotConfirmEvenWithAnInSliceStill() throws {
+        try assertNeedsReviewWithoutObservationOrStatement(inferred: "Possible validation failure")
+    }
+
+    func testTitleAloneCannotConfirmEvenWithAnInSliceStill() throws {
+        try assertNeedsReviewWithoutObservationOrStatement(inferred: " \n\t")
+    }
+
+    private func assertNeedsReviewWithoutObservationOrStatement(inferred: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let still = "export/shots/001.jpg"
+        let url = root.appendingPathComponent(still)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("frame".utf8).write(to: url)
+        let shot = ShotRecord(id: "shot-001", tMedia: 2, rawPath: still, annotatedPath: nil, note: "", source: .typed)
+        let slice = SliceRecord(sliceId: "slice-01", startMedia: 0, endMedia: 4, trigger: .shot,
+                                associatedShotId: shot.id, clipPath: nil, stills: [still], analysisStatus: .success, score: 1)
+        let candidate = CandidateRecord(decision: .keep, confidence: 0.9, kind: .bug, title: "Save",
+                                        observed: "  ", stated: "", inferred: inferred,
+                                        agentInstructionsDraft: "", quotes: [], frameReferences: [still])
+        let issues = EvidenceValidator.canConfirm(
+            candidate: candidate, slice: slice, transcript: FullTranscript(sessionId: "s", language: "en", segments: []),
+            sessionURL: root, shots: [shot]
+        )
+        XCTAssertFalse(issues.isEmpty, "A still needs an observation or statement")
+        let archived = TaskRecord(taskId: "T", sourceSliceId: slice.sliceId, kind: .bug, status: .confirmed,
+                                  title: candidate.title, observed: candidate.observed, stated: candidate.stated,
+                                  inferred: candidate.inferred, agentInstructions: "", quotes: [], evidenceMedia: [still],
+                                  confidence: 0.9)
+        let result = try XCTUnwrap(EvidenceValidator.applyExportEvidence(
+            tasks: [archived], sessionURL: root, slices: [slice], shots: [shot]
+        ).first)
+        XCTAssertEqual(result.evidenceMedia, ["shots/001.jpg"])
+        XCTAssertEqual(result.status, .needsReview)
     }
 
     func testInferredCopiedIntoObservedBlocksConfirm() {

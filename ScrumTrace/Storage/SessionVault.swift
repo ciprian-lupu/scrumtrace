@@ -79,6 +79,11 @@ final class SessionVault: @unchecked Sendable {
         return rootURL.appendingPathComponent(safe, isDirectory: true)
     }
 
+    private static let startFolders = [
+        ScrumTracePath.archive, ScrumTracePath.export, ScrumTracePath.shots,
+        ScrumTracePath.exportShots, ScrumTracePath.media, ScrumTracePath.mediaWork
+    ]
+
     func createSession(product: ProductContext) throws -> (url: URL, manifest: SessionManifest) {
         try ensureRoot()
         let id = makeSessionID()
@@ -102,14 +107,7 @@ final class SessionVault: @unchecked Sendable {
             throw SessionVaultError.writeFailed("session folder")
         }
         do {
-            for folder in [
-                ScrumTracePath.archive,
-                ScrumTracePath.export,
-                ScrumTracePath.shots,
-                ScrumTracePath.exportShots,
-                ScrumTracePath.media,
-                ScrumTracePath.mediaWork
-            ] {
+            for folder in Self.startFolders {
                 let dest = url.appendingPathComponent(folder)
                 if (try? dest.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
                     try ExportRel.removeItemIfRegularFile(dest, sessionRoot: url)
@@ -243,10 +241,15 @@ final class SessionVault: @unchecked Sendable {
 
     func recentSessions(limit: Int = 12) -> [SessionManifest] {
         guard ExportRel.isUsableSessionRoot(rootURL) else { return [] }
-        let loaded: [SessionManifest] = listedSessionIds().compactMap { id in
-            try? loadManifest(id: id)
-        }
+        let loaded = listedSessionIds().compactMap(matchingManifest)
         return Array(loaded.sorted { $0.createdAt > $1.createdAt }.prefix(limit))
+    }
+
+    /// The library can show a mismatched folder for manual review. Automatic actions
+    /// must never use its manifest to act on a different Session.
+    private func matchingManifest(id: String) -> SessionManifest? {
+        guard let manifest = try? loadManifest(id: id), manifest.sessionId == id else { return nil }
+        return manifest
     }
 
     func nextShotIndex(sessionId: String) -> Int {
@@ -478,12 +481,32 @@ final class SessionVault: @unchecked Sendable {
     func pruneCompletedOlderThan(days: Int) {
         guard days > 0 else { return }
         let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
-        for manifest in recentSessions(limit: 500) where manifest.createdAt < cutoff {
+        // Retention covers the entire vault. Read one manifest at a time, independently
+        // of the size and ordering of the Recent recordings list.
+        for id in listedSessionIds() {
+            guard let manifest = matchingManifest(id: id),
+                  manifest.createdAt < cutoff else { continue }
             if let imported = manifest.importOrigin?.importedAt, imported >= cutoff { continue }
-            if manifest.lifecycle.isPrunable {
-                removeAbandonedSession(id: manifest.sessionId)
-            }
+            guard isCompleteForRetention(manifest) else { continue }
+            removeAbandonedSession(id: id)
         }
+    }
+
+    private func isCompleteForRetention(_ manifest: SessionManifest) -> Bool {
+        guard let origin = manifest.importOrigin, origin.scope == .evidence else {
+            return manifest.lifecycle.isPrunable
+        }
+        // Evidence imports clear the local stages because they cannot be processed
+        // here. Use the original stages only when both preserved copies still agree.
+        let session = sessionURL(id: manifest.sessionId)
+        guard origin.kind == .imported, manifest.pipelineStatus == .completed, manifest.completedStages.isEmpty,
+              let data = ExportRel.readContainedData(relative: SessionTransfer.baselineManifest, sessionURL: session),
+              data == ExportRel.readContainedData(relative: ScrumTracePath.exportManifest, sessionURL: session),
+              let original = try? decoder.decode(SessionManifest.self, from: data),
+              original.manifestVersion == MediaBudget.manifestVersion, original.manifestVersion == manifest.manifestVersion,
+              Self.isValidSessionId(original.sessionId), original.sessionId == origin.originalSessionID,
+              original.createdAt == manifest.createdAt else { return false }
+        return original.lifecycle.isPrunable
     }
 
     /// Capture never started. Do not leave an empty folder in Recent / Retry.
@@ -499,103 +522,36 @@ final class SessionVault: @unchecked Sendable {
         ExportRel.removeOwnedSessionFolder(sessionURL: session, sessionsRoot: rootURL)
     }
 
-    /// Next launch: drop folders created for a Start that never captured
-    /// (permission sheet, then Quit). Keep anything with a movie, WAV, or Shot.
+    /// Only a readable, empty Start may be discarded automatically. An evidence-only
+    /// import can still have a recoverable export without a movie, WAV or original Shot.
     func pruneAbandonedStarts() {
-        guard ExportRel.isUsableSessionRoot(rootURL) else { return }
         for id in listedSessionIds() {
-            guard Self.isValidSessionId(id) else { continue }
-            let session = sessionURL(id: id)
-            guard ExportRel.isUsableSessionRoot(session) else { continue }
-            if (try? session.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-                continue
-            }
-            if ExportRel.existingSessionFile(ScrumTracePath.sessionMovie, sessionURL: session) != nil {
-                continue
-            }
-            if ExportRel.existingSessionFile(ScrumTracePath.audioWav, sessionURL: session) != nil {
-                continue
-            }
-            if archiveHasLiveCaptureResidue(session) {
-                continue
-            }
-            guard let manifest = try? loadManifest(id: id) else {
-                if archiveHasShotResidue(session) { continue }
-                removeAbandonedSession(id: id)
-                continue
-            }
-            guard manifest.pipelineStatus == .idle,
+            guard let manifest = matchingManifest(id: id),
+                  manifest.pipelineStatus == .idle,
                   manifest.duration.mediaSeconds == 0,
-                  manifest.shots.isEmpty else { continue }
-            if archiveHasShotResidue(session) { continue }
+                  manifest.shots.isEmpty,
+                  isEmptyStartFolder(sessionURL(id: id)) else { continue }
             removeAbandonedSession(id: id)
         }
     }
 
-    /// Catalog write can fail after PNG persist (`captureShot`). Missing or
-    /// corrupt manifests must also keep a session that already holds Shot files.
-    /// A planted `archive/shots` directory symlink is not residue.
-    private func archiveHasShotResidue(_ session: URL) -> Bool {
-        let shotsRel = ScrumTracePath.shots
-        if ExportRel.containsSymlinkComponent(shotsRel, sessionURL: session) {
-            return false
+    /// Allow only the manifest and empty directories made by createSession.
+    /// Include hidden files and fail closed on directory or metadata read errors.
+    private func isEmptyStartFolder(_ folder: URL, prefix: String = "") -> Bool {
+        guard let directory = ExportRel.unfollowedDirectoryURL(folder),
+              let entries = try? fileManager.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey]
+              ) else { return false }
+        for entry in entries {
+            let path = prefix + entry.lastPathComponent
+            if path == ScrumTracePath.manifest { continue }
+            guard Self.startFolders.contains(path) else { return false }
+            // Never descend through a planted shots link. Removal unlinks the link itself.
+            if path == ScrumTracePath.shots,
+               (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+            guard isEmptyStartFolder(entry, prefix: path + "/") else { return false }
         }
-        let shots = session.appendingPathComponent(shotsRel)
-        if (try? shots.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-            return false
-        }
-        guard let children = try? fileManager.contentsOfDirectory(
-            at: shots,
-            includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return false }
-        if (try? shots.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-            return false
-        }
-        for url in children {
-            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-                continue
-            }
-            let childRel = "\(shotsRel)/\(url.lastPathComponent)"
-            if ExportRel.containsSymlinkComponent(childRel, sessionURL: session) {
-                continue
-            }
-            if ExportRel.isContainedRegularFile(url, sessionRoot: session) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// A Start that created unique live capture files but crashed before
-    /// `renameat` onto `session.mp4` / `audio.wav` is not an empty folder.
-    private func archiveHasLiveCaptureResidue(_ session: URL) -> Bool {
-        let archive = session.appendingPathComponent("archive")
-        if (try? archive.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-            return false
-        }
-        if ExportRel.containsSymlinkComponent("archive", sessionURL: session) {
-            return false
-        }
-        guard let children = try? fileManager.contentsOfDirectory(
-            at: archive,
-            includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return false }
-        if (try? archive.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-            return false
-        }
-        for url in children {
-            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-                continue
-            }
-            let name = url.lastPathComponent
-            guard name.hasPrefix("scrumtrace-live-") else { continue }
-            if ExportRel.isContainedRegularFile(url, sessionRoot: session) {
-                return true
-            }
-        }
-        return false
+        return true
     }
 
     private static let folderStamp: DateFormatter = {

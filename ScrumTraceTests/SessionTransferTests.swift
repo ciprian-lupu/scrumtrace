@@ -129,6 +129,22 @@ final class SessionTransferTests: XCTestCase {
         }
     }
 
+    func testStartupPreservesEvidenceImportWithUnreadableManifest() throws {
+        try fixture { base, source, id in
+            let receiver = SessionVault(rootURL: base.appendingPathComponent("receiver/sessions"))
+            let export = source.sessionURL(id: id).appendingPathComponent(ScrumTracePath.export)
+            let imported = try SessionTransfer(vault: receiver).importRecording(from: export)
+            let session = receiver.sessionURL(id: imported)
+            let context = session.appendingPathComponent(ScrumTracePath.agentContext)
+            XCTAssertEqual(try String(contentsOf: context, encoding: .utf8), "# Context")
+            try Data("{".utf8).write(to: session.appendingPathComponent(ScrumTracePath.manifest), options: .atomic)
+
+            receiver.pruneAbandonedStarts()
+
+            XCTAssertTrue(FileManager.default.fileExists(atPath: context.path), "A damaged catalog must not destroy recoverable evidence")
+        }
+    }
+
     func testLegacySessionAndExportFoldersRemainImportableWithoutClaimingVerifiedOrigin() throws {
         try fixture { base, source, id in
             let receiver = SessionVault(rootURL: base.appendingPathComponent("receiver/sessions"))
@@ -352,11 +368,96 @@ final class SessionTransferTests: XCTestCase {
         XCTAssertLessThanOrEqual(PackBudget.exportFolderBytes(sessionURL: root), MediaBudget.maxZipBytes)
     }
 
+    func testRetentionDoesNotUseAnExpiredCopyToDeleteTheOriginal() throws {
+        try fixture { _, vault, id in
+            let original = vault.sessionURL(id: id)
+            let audio = original.appendingPathComponent(ScrumTracePath.audioWav)
+            var expired = try vault.loadManifest(id: id)
+            XCTAssertEqual(expired.pipelineStatus, .offlineFailed)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+            expired.createdAt = Date(timeIntervalSinceNow: -90 * 86_400)
+            expired.fixtureStatus = .completed
+            expired.fixtureStages = [.transcribing, .slicing, .evaluating, .synthesizing, .completed]
+            let copy = vault.sessionURL(id: "backup")
+            try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+            try SessionTransfer.encoder().encode(expired).write(to: copy.appendingPathComponent(ScrumTracePath.manifest))
+
+            XCTAssertEqual(vault.recentSessions().map(\.sessionId), [id])
+            vault.pruneCompletedOlderThan(days: 7)
+
+            XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path), "An expired copy cannot authorize deleting the original")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path), "A folder with an inconsistent identity needs review")
+        }
+    }
+
+    private func withOldEvidenceImport(
+        stages: [PipelineStatus] = [.transcribing, .slicing, .evaluating, .synthesizing, .completed],
+        _ body: (SessionVault, String) throws -> Void
+    ) throws {
+        try fixture { base, source, id in
+            var original = try source.loadManifest(id: id)
+            original.createdAt = Date(timeIntervalSinceNow: -180 * 86_400)
+            original.fixtureStatus = .completed
+            original.fixtureStages = stages
+            let export = source.sessionURL(id: id).appendingPathComponent(ScrumTracePath.export)
+            try SessionTransfer.encoder().encode(original).write(to: export.appendingPathComponent(ScrumTracePath.manifest))
+            let receiver = SessionVault(rootURL: base.appendingPathComponent("receiver/sessions"))
+            let imported = try SessionTransfer(vault: receiver).importRecording(from: export)
+            var copy = try receiver.loadManifest(id: imported)
+            XCTAssertEqual(copy.importOrigin?.scope, .evidence)
+            XCTAssertTrue(copy.completedStages.isEmpty)
+            copy.importOrigin?.importedAt = Date(timeIntervalSinceNow: -90 * 86_400)
+            try receiver.write(manifest: &copy)
+            try body(receiver, imported)
+        }
+    }
+
+    func testCompletedEvidenceImportExpiresAfterItsOwnRetentionPeriod() throws {
+        try withOldEvidenceImport { vault, id in
+            vault.pruneCompletedOlderThan(days: 120)
+            XCTAssertEqual(vault.listedSessionIds(), [id])
+
+            vault.pruneCompletedOlderThan(days: 7)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: vault.sessionURL(id: id).path))
+        }
+    }
+
+    func testEvidenceImportKeepsHistoricalCompletionWithMissingStages() throws {
+        try withOldEvidenceImport(stages: [.transcribing, .slicing, .synthesizing, .completed]) { vault, id in
+            vault.pruneCompletedOlderThan(days: 7)
+            XCTAssertEqual(vault.listedSessionIds(), [id])
+        }
+    }
+
+    func testEvidenceImportIsKeptWhenExportDisagreesWithPrivateBaseline() throws {
+        try withOldEvidenceImport { vault, id in
+            let export = vault.sessionURL(id: id).appendingPathComponent(ScrumTracePath.exportManifest)
+            var changed = try SessionTransfer.decoder().decode(SessionManifest.self, from: Data(contentsOf: export))
+            changed.tasks.removeAll()
+            try SessionTransfer.encoder().encode(changed).write(to: export, options: .atomic)
+
+            vault.pruneCompletedOlderThan(days: 7)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: export.path))
+        }
+    }
+
+    func testEvidenceImportIsKeptWhenOriginalSessionIDDoesNotMatch() throws {
+        try withOldEvidenceImport { vault, id in
+            var copy = try vault.loadManifest(id: id)
+            copy.importOrigin?.originalSessionID = "another-recording"
+            try vault.write(manifest: &copy)
+
+            vault.pruneCompletedOlderThan(days: 7)
+            XCTAssertEqual(vault.listedSessionIds(), [id])
+        }
+    }
+
     func testOldRecordingIsNotPrunedImmediatelyAfterImport() throws {
         try fixture { base, source, id in
             var original = try source.loadManifest(id: id)
             original.createdAt = Date().addingTimeInterval(-365 * 86400)
             original.fixtureStatus = .completed
+            original.fixtureStages = [.transcribing, .slicing, .evaluating, .synthesizing, .completed]
             try source.write(manifest: &original)
             let receiver = SessionVault(rootURL: base.appendingPathComponent("receiver/sessions"))
             let imported = try SessionTransfer(vault: receiver).importRecording(from: source.sessionURL(id: id))

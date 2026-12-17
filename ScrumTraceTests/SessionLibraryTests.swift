@@ -825,7 +825,7 @@ final class SessionLibraryTests: XCTestCase {
             try write(Data(count: 100), to: ScrumTracePath.mediaWork + "/clip.mp4", in: f.vault.sessionURL(id: f.unfinished))
             var manifest = try f.vault.loadManifest(id: f.unfinished)
             manifest.fixtureStatus = .slicing
-            manifest.lifecycle.complete(.transcribing)
+            manifest.complete(.transcribing)
             try f.vault.write(manifest: &manifest)
             await library.refresh().value
             XCTAssertEqual(library.totalArchiveBytes, transcriptBytes + 4_096 + 100)
@@ -864,7 +864,7 @@ final class SessionLibraryTests: XCTestCase {
 
             var manifest = try f.vault.loadManifest(id: f.unfinished)
             manifest.fixtureStatus = .slicing
-            manifest.lifecycle.complete(.transcribing)
+            manifest.complete(.transcribing)
             try f.vault.write(manifest: &manifest)
             await library.refresh().value
             XCTAssertEqual(counter.value, 5, "Only the rewritten manifest is decoded again")

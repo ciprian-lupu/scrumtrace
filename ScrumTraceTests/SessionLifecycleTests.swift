@@ -14,6 +14,12 @@ final class SessionLifecycleTests: XCTestCase {
 
     // MARK: - Transitions
 
+    func testManifestExposesItsLifecycleForReadingOnly() {
+        let path: PartialKeyPath<SessionManifest> = \SessionManifest.lifecycle
+        XCTAssertFalse(path is WritableKeyPath<SessionManifest, SessionLifecycle>,
+                       "A caller could bypass every transition by assigning .new")
+    }
+
     func testANewSessionIsIdleWithNothingDone() {
         XCTAssertEqual(SessionLifecycle.new, lifecycle(.idle))
     }
@@ -127,13 +133,19 @@ final class SessionLifecycleTests: XCTestCase {
 
     // MARK: - Classifications
 
-    func testStatusOnlyClassifications() {
+    func testStatusClassifications() {
         for status in allStatuses {
             let value = lifecycle(status)
             XCTAssertEqual(value.isUnfinished, status != .idle && status != .completed, "unfinished \(status)")
             XCTAssertEqual(value.isInterrupted, status == .recording || status == .paused, "interrupted \(status)")
-            XCTAssertEqual(value.isPrunable, status == .completed, "prunable \(status)")
+            let finished = lifecycle(status, done: [.transcribing, .slicing, .evaluating, .synthesizing, .completed])
+            XCTAssertEqual(finished.isPrunable, status == .completed, "prunable \(status)")
         }
+    }
+
+    func testSpeakerExportPreviouslyMarkedCompleteWithoutAnalysisIsNotPrunable() {
+        let incomplete = lifecycle(.completed, done: [.transcribing, .synthesizing, .completed])
+        XCTAssertFalse(incomplete.isPrunable, "Old speaker edits could complete a Session before slicing and evaluation")
     }
 
     func testExportReadyNeedsSynthesizingDoneAndBothDocuments() {
