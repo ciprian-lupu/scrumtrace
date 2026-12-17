@@ -21,6 +21,17 @@ struct AgentContextRenderer {
         lines.append("- Stack: \(PromptTemplates.wrapUntrustedInline(manifest.productContext.techStack))")
         lines.append("- Media duration: \(Self.clock(manifest.duration.mediaSeconds)) (wall \(Self.clock(manifest.duration.wallSeconds)), \(Self.pauseLabel(manifest.pauses.count)))")
         lines.append("")
+        if sessionURL.lastPathComponent == manifest.sessionId {
+            let vault = SessionVault(rootURL: sessionURL.deletingLastPathComponent())
+            let pins = vault.categorizedPins(sessionId: manifest.sessionId)
+            if !pins.isEmpty {
+                lines.append("## Categorized pins")
+                for pin in pins {
+                    lines.append("- [\(Self.clock(pin.time))] \(pin.category.title)")
+                }
+                lines.append("")
+            }
+        }
         lines.append(ComparisonReport.markdown(manifest))
         lines.append(contentsOf: localProcedureLines(manifest.localProcedure, sessionURL: sessionURL, omitted: manifest.omitted))
         let confirmed = manifest.tasks.filter { $0.status == .confirmed }

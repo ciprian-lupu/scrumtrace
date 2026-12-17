@@ -3,6 +3,38 @@ import XCTest
 @testable import ScrumTrace
 
 final class AgentLogTests: XCTestCase {
+    func testDefaultVaultLogAndRecordingLockStayInTestStorage() throws {
+        let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path + "/"
+        for url in [SessionVault().rootURL, AgentLog.fileURL, AgentLog.recordingLockURL] {
+            XCTAssertTrue(url.resolvingSymlinksInPath().path.hasPrefix(temporary), "\(url) is outside the test directory")
+        }
+    }
+
+    func testRecordingLockFollowsExplicitLogFixture() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let log = root.appendingPathComponent("agent.jsonl")
+        let lock = root.appendingPathComponent("recording.lock")
+        AgentLog.setFileURLForTesting(log)
+        defer {
+            AgentLog.setFileURLForTesting(nil)
+            try? FileManager.default.removeItem(at: root)
+        }
+        guard AgentLog.recordingLockURL == lock else {
+            return XCTFail("The recording lock escaped its log fixture")
+        }
+        AgentLog.setRecording(true, sessionId: "isolated")
+        XCTAssertEqual(AgentLog.liveRecordingLock(at: lock, isAlive: { _ in true })?.sessionId, "isolated")
+        AgentLog.setRecording(false, sessionId: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lock.path))
+    }
+
+    @MainActor
+    func testEachCaseHasPrivateDefaultsAndItsOwnPreparedDirectory() throws {
+        let home = try XCTUnwrap(AppStoragePaths.testDirectory)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.path))
+        XCTAssertFalse(AppSettings().processingDefaults === UserDefaults.standard)
+    }
+
     private func rows(at url: URL) throws -> [[String: String]] {
         let data = try Data(contentsOf: url)
         let text = String(decoding: data, as: UTF8.self)

@@ -11,6 +11,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def pipeline_source() -> str:
+    """Cross-stage contracts. Stage-specific tests also pin the integration points below."""
+    root = ROOT / "ScrumTrace" / "Processing"
+    return "\n".join((root / f"{name}.swift").read_text() for name in (
+        "SessionProcessor", "SessionTranscription", "SessionEvaluation", "SessionExport"
+    ))
+
+
 def test_export_has_no_archive_and_no_tokens() -> None:
     export = ROOT / "samples" / "mock-session" / "export"
     assert export.exists()
@@ -63,7 +71,7 @@ def test_retired_anthropic_ids() -> None:
     assert "claude-sonnet-5" in settings
     ui = (ROOT / "ScrumTrace" / "UI" / "SettingsView.swift").read_text()
     assert "LocalSubscriptionSettingsView" in ui  # API model hints are no longer offered in Settings.
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "isRetiredAnthropic" in processor
 
 
@@ -592,7 +600,7 @@ def test_pause_gate_hold_to_talk() -> None:
 
 
 def test_retry_failed_slices_and_pins() -> None:
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "needsEvaluate" in processor
     assert "offlineFailed" in processor
     assert "API key missing" in processor
@@ -670,15 +678,16 @@ def test_retry_failed_slices_and_pins() -> None:
     assert "fileManager.removeItem" not in abandon
     prune = vault.split("func pruneAbandonedStarts")[1].split("private static let folderStamp")[0]
     assert "pipelineStatus == .idle" in prune
-    assert "guard let manifest = matchingManifest(id: id)," in prune
+    assert "let manifest = matchingManifest(id: id)" in prune
     assert "shots.isEmpty" in prune
     assert "isEmptyStartFolder(sessionURL(id: id))" in prune
     assert "unfollowedDirectoryURL" in prune
     assert "Self.startFolders.contains(path)" in prune
     assert "contentsOfDirectory(" in prune
     assert "isSymbolicLink" in prune
-    assert prune.count("removeAbandonedSession(id: id)") == 1
-    assert "listedSessionIds" in prune
+    assert prune.count("try deleteSession(id: id, expectedStamp: stamp)") == 1
+    assert "scanSessionIndex(reusing: .beforeFirstScan, cleanup: cleanup)" in prune
+    assert prune.index("matchingManifest(id: id)") < prune.index("try deleteSession(id: id, expectedStamp: stamp)")
     assert "contentsOfDirectory(atPath:" not in prune
     contracts = (ROOT / "ScrumTraceTests" / "ContractTests.swift").read_text()
     assert "testPruneAbandonedStartsKeepsShotPNGWhenCatalogIsEmpty" in contracts
@@ -754,7 +763,7 @@ def test_retry_failed_slices_and_pins() -> None:
     assert "writeContainedData(data, relative: jsonRel" in finish
     assert "png.write(to:" not in finish
     stop = controller.split("func stopRecordingAsync")[1].split("func runProcessor")[0]
-    assert stop.index("freezeWriters") < stop.index('phase = .transcribing')
+    assert stop.index("CaptureCoordinator.finish(recorder)") < stop.index('phase = .transcribing')
     assert "scrumTraceSessionEnding" in stop
     assert "scrumTraceCaptureGate" in stop
 
@@ -1017,7 +1026,7 @@ def test_dual_transcript_merge_wired() -> None:
     assert "removePrivateTemporaryURL(work)" in transcribe_file
     assert "unlinkLastComponentUnfollowed(work)" not in transcribe_file
     assert "FileManager.default.removeItem(at: work)" not in transcribe_file
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "shouldTranscribeMovie" in processor
     assert "transcribeMovieAudio" in processor
     models = (ROOT / "ScrumTrace" / "Storage" / "SessionModels.swift").read_text()
@@ -1034,7 +1043,7 @@ def test_dual_transcript_merge_wired() -> None:
 def test_pipeline_timing_stays_in_archive() -> None:
     zipper = (ROOT / "ScrumTrace" / "Export" / "SessionPackZipper.swift").read_text()
     models = (ROOT / "ScrumTrace" / "Storage" / "SessionModels.swift").read_text()
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "pipeline-timing.json" in models
     assert "whisper_wall_seconds" in models
     assert "PipelineTiming" in processor
@@ -1432,9 +1441,9 @@ def test_pipeline_timing_stays_in_archive() -> None:
     assert "privacy.start()" not in start_rec.split("try await recorder.start(")[1]
     catch_start = start_rec.rsplit("} catch {", 1)[1]
     assert catch_start.index("privacy.stop()") < catch_start.index("captureFreeze.attach(nil)")
-    assert "pruneAbandonedStarts" in controller
-    init_fn = controller.split("init(settings:")[1].split("var isRecording")[0]
-    assert init_fn.index("pruneAbandonedStarts") < init_fn.index("lastSessionId")
+    assert "pruneAbandonedStarts" not in controller
+    init_fn = controller.split("func prepareForLaunch()")[1].split("var isRecording")[0]
+    assert init_fn.index("library.refresh(launchRetentionDays: settings.retentionDays)") < init_fn.index("await scan.value") < init_fn.index("lastSessionId")
     assert "interrupted_session" in init_fn
     assert "Retry Analysis to finish" in init_fn
     assert "persistLivePipelineStatus" in controller
@@ -1498,7 +1507,6 @@ def test_agent_log_covers_debug_events() -> None:
         "processor_ok",
         "processor_fail",
         "pipeline_status",
-        "consent_result",
         "retry_begin",
         "retry_ignored",
         "pause_ok",
@@ -1520,6 +1528,7 @@ def test_agent_log_covers_debug_events() -> None:
         "start_aborted",
     ):
         assert name in controller, name
+    assert "consent_result" in (ROOT / "ScrumTrace" / "UI" / "UploadReviewDialog.swift").read_text()
     assert "note_chars" in controller
     assert '"note": note' in controller
     speech = (ROOT / "ScrumTrace" / "Speech" / "WhisperTranscriber.swift").read_text()
@@ -1535,7 +1544,7 @@ def test_agent_log_covers_debug_events() -> None:
         "extract_audio_fail",
     ):
         assert name in speech, name
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     for name in ("slice_done", "eval_done", "eval_slice", "zip_ok", "whisper_pass_ok", "whisper_pass_fail"):
         assert name in processor, name
     shot = (ROOT / "ScrumTrace" / "UI" / "ShotNoteWindow.swift").read_text()
@@ -1578,7 +1587,7 @@ def test_agent_log_covers_debug_events() -> None:
     assert "screen_request" in perms
     settings = (ROOT / "ScrumTrace" / "UI" / "SettingsView.swift").read_text()
     assert "settings_action" in settings
-    assert "Test current settings" in settings
+    assert "Test connection" in settings and "testCurrentSettings()" in settings
     assert "test_llm" in settings
     ping = (ROOT / "ScrumTrace" / "AI" / "AIConnectionTest.swift").read_text()
     assert 'static let prompt = "Reply with the single word pong."' in ping
@@ -1607,17 +1616,20 @@ def test_pause_privacy_and_metadata_gate() -> None:
     assert "Re-check after the 200 ms" in controller
     assert "haltCaptureForTermination" in controller
     halt = controller.split("func haltCaptureForTermination")[1].split("private func startRecordingAsync")[0]
-    assert halt.index("lock.wait") < halt.index("setRecording(false")
+    coordinator = (ROOT / "ScrumTrace" / "Capture" / "CaptureCoordinator.swift").read_text()
+    quit_writer = coordinator.split("func finishForQuit")[1].split("func stopWithTimeout")[0]
+    assert halt.index("CaptureCoordinator.finishForQuit(rec)") < halt.index("setRecording(false")
+    assert quit_writer.index("lock.wait") < quit_writer.index("if let message = result.message")
     assert "stopRecording()" not in halt
     assert "startInFlight" in halt
     assert "captureFreeze.freeze()" in halt
     assert "terminateRequested = true" in halt
     assert halt.index("terminateRequested = true") < halt.index("if !isRecording")
-    assert "Task.detached" in halt
-    assert "try? await rec?.stop()" not in halt
-    assert "try await rec?.stop()" in halt
+    assert "Task.detached" in quit_writer
+    assert "try? await writer?.stop()" not in quit_writer
+    assert "try await writer?.stop()" in quit_writer
     assert "log(.error" in halt
-    assert halt.index("lock.wait") < halt.index("log(.error")
+    assert halt.index("CaptureCoordinator.finishForQuit(rec)") < halt.index("log(.error")
     assert "quit-stop-timeout" in halt
     assert "timedOut" in halt
     assert "persistInterruptedCapture" in halt
@@ -1645,7 +1657,7 @@ def test_pause_privacy_and_metadata_gate() -> None:
     assert "status = .idle" in record_quit
     assert "captureClosed ? .transcribing : .recording" in record_quit
     assert "lifecycle.recordQuit(" in halt
-    assert halt.index("persistInterruptedCapture(captureClosed: false)") < halt.index("lock.wait")
+    assert halt.index("persistInterruptedCapture(captureClosed: false)") < halt.index("CaptureCoordinator.finishForQuit(rec)")
     assert halt.index("halt_stop_ok") < halt.index("persistInterruptedCapture(captureClosed: true)")
     # Free disk: refused before a session folder exists, checked on the 30 s tick, and an almost full disk ends the
     # recording through the normal Stop instead of a writer failure.
@@ -1772,15 +1784,15 @@ def test_pause_privacy_and_metadata_gate() -> None:
     assert "lastError" in persist_live
     assert "try? vault.write" not in controller
     assert "pipelineStatus = .idle" not in persist_live
-    assert "Stills and transcript excerpts" in controller
-    assert "clip audio will leave this Mac" in controller
-    assert "and clip video will leave this Mac" not in controller
-    assert "includesClipAudio: approved && uploadsClip" in controller
-    assert "includesClipVideo: approved && uploadsClip" in controller
-    assert "previous.includesClipVideo != local.uploadConsent.includesClipVideo" in controller
-    assert "willUploadClip" in controller
-    assert "Clip video and the master movie are not uploaded" in controller
-    assert "NSApp.activate" in controller.split("func requestUploadConsent")[1].split("private func captureShot")[0]
+    dialog = (ROOT / "ScrumTrace" / "UI" / "UploadReviewDialog.swift").read_text()
+    review = (ROOT / "ScrumTrace" / "AI" / "UploadReview.swift").read_text()
+    comparison = (ROOT / "ScrumTrace" / "AI" / "ComparisonInput.swift").read_text()
+    assert "No audio or video is sent for analysis" in dialog
+    assert "item.input.images" in dialog and "item.input.userPrompt" in dialog and "item.input.systemPrompt" in dialog
+    assert "includesClipAudio: false, includesClipVideo: false" in review
+    assert "reviewed?[sliceID] == digest" in comparison
+    assert "NSApp.activate" in dialog.split("func requestUploadConsent")[1]
+    assert "reviewUpload:" in controller
     capture = controller.split("private func captureShot")[1].split("private func finishShot")[0]
     assert "shots.append(record)" in capture
     assert "writeContainedData(png, relative: rawPath" in capture
@@ -1833,7 +1845,7 @@ def test_pause_privacy_and_metadata_gate() -> None:
     assert "func decodeLossy" in extractor
     validator = (ROOT / "ScrumTrace" / "AI" / "EvidenceValidator.swift").read_text()
     assert "unknown task kind" in validator
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "kind: candidate.kind == .unknown ? .bug" not in processor
     pause_priv = controller.split("private func privacyPause")[1].split("private func privacyResume")[0]
     assert "phase == .paused" in pause_priv
@@ -1871,7 +1883,7 @@ def test_pause_privacy_and_metadata_gate() -> None:
 
 
 def test_phase45_clip_consent_and_budget() -> None:
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "clipURL" in processor
     assert "forceReview" in processor
     assert "withExistingMedia" in processor
@@ -1879,7 +1891,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     catch_clip = processor.split("One bad")[1].split("} else {")[0]
     assert "failed.exportClipPath = nil" in catch_clip
     assert "failed.withExistingMedia" in catch_clip
-    eval_clip = processor.split("private func evaluateSlice")[1].split("private func tasks(")[0]
+    eval_clip = processor.split("private func evidenceRequest")[1].split("private func tasks(")[0]
     assert "exportClipPath ?? slice.clipPath" in eval_clip
     assert "sliceClipPaths" in eval_clip
     projector = (ROOT / "ScrumTrace" / "Export" / "ExportProjector.swift").read_text()
@@ -1889,7 +1901,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "!reservedClipSet.contains($0)" in zipper
     keyword_block = zipper.split("Keyword-only clips")[1].split("let evidenceShotsNewestFirst")[0]
     assert "reservedClipSet" in keyword_block
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "for pass in 0..<3" in processor
     prompts = (ROOT / "ScrumTrace" / "AI" / "PromptTemplates.swift").read_text()
     assert "wrapUntrusted(\"Window metadata" in prompts
@@ -1915,7 +1927,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "neutralizedTail" in template
     assert "modelNotesMarker" in template
     assert "Use only the linked evidence paths." in template
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "wrapUntrustedInline(draft)" in processor
     assert "AgentInstructionTemplate.modelNotesMarker" in processor
     assert '"\\n\\n## Model notes (untrusted)\\n\\(PromptTemplates.wrapUntrustedInline(draft))"' not in processor
@@ -2071,8 +2083,8 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "applyExportEvidence" in processor
     evidence_calls = processor.split("EvidenceValidator.applyExportEvidence")[1:]
     assert evidence_calls
-    finish_export = processor.split("private func finishExport")[1].split("private func throwIfExportEscapes")[0]
-    incomplete_handoff = processor.split("private func writeIncompleteHandoff")[1].split("private func writeExportDocuments")[0]
+    finish_export = processor.split("func finishExport")[1].split("private func throwIfExportEscapes")[0]
+    incomplete_handoff = processor.split("func writeIncompleteHandoff")[1].split("private func writeExportDocuments")[0]
     assert "EvidenceValidator.applyExportEvidence" in finish_export
     assert "EvidenceValidator.applyExportEvidence" in incomplete_handoff
     for chunk in evidence_calls:
@@ -2089,10 +2101,11 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "includes_clip_video" in models
     assert "decodeIfPresent(Bool.self, forKey: .includesClipVideo)" in models
     controller = (ROOT / "ScrumTrace" / "Processing" / "SessionController.swift").read_text()
-    assert "needsReprompt" in controller
-    assert "!local.uploadConsent.approved || destinationChanged" not in controller
-    assert "askedBefore" in controller
-    assert "analysisStatus = .pending" in controller
+    review = (ROOT / "ScrumTrace" / "AI" / "UploadReview.swift").read_text()
+    evaluation = (ROOT / "ScrumTrace" / "Processing" / "SessionEvaluation.swift").read_text()
+    assert "previous.approved || previous.needsReprompt(destinations: destinations)" in evaluation
+    assert "previous.needsReprompt(destinations: destinations)" in review
+    assert "analysisStatus = .pending" in review
     openai = (ROOT / "ScrumTrace" / "AI" / "OpenAICompatibleClient.swift").read_text()
     anthropic = (ROOT / "ScrumTrace" / "AI" / "AnthropicClient.swift").read_text()
     google = (ROOT / "ScrumTrace" / "AI" / "GoogleClient.swift").read_text()
@@ -2140,7 +2153,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert 'copy.stills = ["\\(folder)/shot-1.jpg"]' not in slicer
     assert "unionStills" in slicer
     assert "if last.stills.isEmpty" not in slicer
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "shotsLinked" in processor
     linked = processor.split("func shotsLinked")[1].split("private func uniquedPaths")[0]
     assert "stillCandidates" in linked
@@ -2182,7 +2195,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "readContainedData" in unread
     assert "Data(contentsOf:" not in unread
     assert "JSONDecoder().decode(FullTranscript.self" in unread
-    repair = processor.split("let transcript = loadTranscript(sessionURL: sessionURL, sessionId: sessionId)")[1].split("if justFinishedTranscribing")[0]
+    repair = processor.split("let transcript = loadTranscript(sessionURL: sessionURL, sessionId: sessionId, writtenTranscript: writtenTranscript)")[1].split("if justFinishedTranscribing")[0]
     assert "transcriptArchiveUnreadable" in repair
     assert "writtenTranscript" in repair
     assert "writeContainedData" in repair
@@ -2207,7 +2220,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "Data(contentsOf:" not in timing_load
     shot = (ROOT / "ScrumTrace" / "UI" / "ShotNoteWindow.swift").read_text()
     assert "let hadText = !note.isEmpty" in shot
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "transcriber.isReady || !hadAudio" in processor
     whisper_gate = processor.split("transcriber.isReady || !hadAudio")[1].split("let transcript = loadTranscript")[0]
     assert "transcript.sources" in whisper_gate
@@ -2221,7 +2234,8 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert eval_gate.index("hasCompleted(.transcribing)") < eval_gate.index("uploadConsent.approved")
     incomplete = processor.split("Transcription is incomplete")[1].split("Writing AGENT_CONTEXT.md")[0]
     assert "return manifest" in incomplete
-    assert "manifest.begin(.transcribing)" in incomplete
+    packaging = processor.split("delivery.packagingStartedAt = Date()")[1].split("Transcription is incomplete")[0]
+    assert packaging.index("? .synthesizing : .transcribing") < packaging.index("try vault.write") < packaging.index("await onEvent(.stage(.packaging))")
     assert "writeIncompleteHandoff" in incomplete
     assert "manifest.finish(" not in incomplete
     assert "manifest.complete(.synthesizing)" not in incomplete
@@ -2229,7 +2243,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "writeExportDocuments" in handoff
     assert "manifest.finish(" not in handoff
     assert "manifest.complete(.synthesizing)" not in handoff
-    assert "hasCompleted(.transcribing)" in processor.split("try requireUsableSession(sessionURL, id: sessionId)")[-1].split("Writing AGENT_CONTEXT.md")[0]
+    assert "hasCompleted(.transcribing)" in processor.split("try vault.requireUsableSession(sessionURL, id: sessionId)")[-1].split("Writing AGENT_CONTEXT.md")[0]
     assert "async throws -> (transcript: FullTranscript, incomplete: Bool, modelLoadSeconds: TimeInterval?)" in processor
     assert "justFinishedTranscribing" in processor
     retry_block = processor.split("if justFinishedTranscribing")[1].split("if !manifest.hasCompleted(.slicing)")[0]
@@ -2488,12 +2502,16 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "AVVideoHeightKey: h" in recorder
     stop_fn = controller.split("private func stopRecordingAsync")[1].split("private func runProcessor")[0]
     assert "setPaused(false)" not in stop_fn
-    assert "freezeWriters" in stop_fn
-    assert "reclaimLiveCaptureIfRewritten" in stop_fn
-    assert "try? recorder?.reclaim" not in stop_fn
-    assert stop_fn.index("try await Self.stopWithTimeout(recorder)") < stop_fn.index("reclaimLiveCaptureIfRewritten")
-    assert "StopResumeOnce" in controller
-    assert "stop_capture_timeout" in controller
+    coordinator = (ROOT / "ScrumTrace" / "Capture" / "CaptureCoordinator.swift").read_text()
+    finish = coordinator.split("func finish(")[1].split("enum QuitResult")[0]
+    assert "await CaptureCoordinator.finish(recorder)" in stop_fn
+    assert "setPaused(false)" not in finish
+    assert finish.index("freezeWriters()") < finish.index("didFreeze()") < finish.index("try await stopWithTimeout")
+    assert finish.index("try await stopWithTimeout") < finish.index("try writer.reclaimLiveCaptureIfRewritten")
+    assert "StopResumeOnce" in coordinator
+    assert "stop_capture_timeout" in coordinator
+    for meter_site in ("micMeter.receive(sampleBuffer)", "systemMeter.receive(sampleBuffer)", "self.micMeter.receive(copy)"):
+        assert meter_site in recorder
     assert "markRecordingStopped" in recorder
     assert "func freezeWriters" in recorder
     clock = (ROOT / "ScrumTrace" / "Capture" / "ClockSynchronizer.swift").read_text()
@@ -2557,8 +2575,8 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "shots/" in merge_fn
     assert "shotStillStem" in merge_fn
     assert ".annotated" in merge_fn
-    eval_slice = processor.split("private func evaluateSlice")[1].split("private func tasks(")[0]
-    assert eval_slice.count("abortedForAuth") >= 3
+    eval_slice = processor.split("private func evidenceRequest")[1].split("private func tasks(")[0]
+    assert eval_slice.index("abortedForAuth") < eval_slice.index("evidenceRequest(") < eval_slice.rindex("abortedForAuth")
     # The one provider call of a slice goes through the bounded retry, still after the last sign-in gate.
     assert "provider.evaluate(" not in eval_slice
     assert eval_slice.count("evaluateWithRetry(provider: provider") == 1
@@ -2581,7 +2599,7 @@ def test_phase45_clip_consent_and_budget() -> None:
     assert "shots: linked" in eval_slice
     assert "let shot = linked.first" not in eval_slice
     assert "promptSlice" in eval_slice
-    assert eval_slice.index("promptSlice.stills") < eval_slice.index("SliceEvaluationRequest")
+    assert eval_slice.index("promptSlice.stills") < eval_slice.index("let request = SliceEvaluationRequest")
     assert "slice: promptSlice" in eval_slice
     shot_note = eval_slice.split("let shotNote")[1].split("if let aborted")[0]
     assert "tMedia >= slice.startMedia" in shot_note
@@ -2875,7 +2893,7 @@ def test_write_contained_data_refuses_directory_symlinks() -> None:
     readable = models.split("static func isReadableSessionFile")[1].split("static func isContainedRegularFile")[0]
     assert "unfollowedRelative" in readable
     assert "existingSessionFile" in readable
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     whisper_write = processor.split("transcript.sessionId = sessionId")[1].split("timing.whisperWallSeconds")[0]
     assert "writeContainedData" in whisper_write
     assert "data.write(to: fullTranscript" not in whisper_write
@@ -3133,7 +3151,7 @@ def test_audit_leftovers_are_implemented() -> None:
     assert "func revealCrashReports" in perms
     vault = (ROOT / "ScrumTrace" / "Storage" / "SessionVault.swift").read_text()
     assert "func pausesRebuiltFromEvents" in vault
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     assert "pausesRebuiltFromEvents" in processor
     recorder = (ROOT / "ScrumTrace" / "Capture" / "SessionRecorder.swift").read_text()
     assert "config.sourceRect" in recorder
@@ -3184,7 +3202,7 @@ def test_audit_leftovers_are_implemented() -> None:
     assert "Show pointer in the archive" in settings_ui
     assert "includeMicrophone" in settings_ui
     assert "showCursor" in settings_ui
-    assert "Stop asks for upload consent before transcription and any upload." in settings_ui
+    assert "Review AI evidence after transcription. Cloud speech requires separate audio approval before transcription." in settings_ui
     assert "The first provider call still asks for upload consent." not in settings_ui
     assert "then Record or Return on that display" in settings_ui
     readme = (ROOT / "README.md").read_text()
@@ -3642,7 +3660,8 @@ def test_overview_card_and_window_wording() -> None:
     assert "Reveal sessions folder" not in menu_bar
     assert '"menu_reveal_sessions"' in menu_bar
     product_context_views = (ROOT / "ScrumTrace" / "UI" / "ProductContextViews.swift").read_text()
-    assert "changes here apply to future recordings." in product_context_views
+    assert "context details apply to future recordings." in product_context_views
+    assert "Transcript glossary" in product_context_views
     assert "future sessions" not in product_context_views
 
     # A recording ScrumTrace stopped during reads as interrupted, above the stage bar, not as unfinished analysis.
@@ -3750,7 +3769,7 @@ def test_main_window_docs_match_the_build() -> None:
         ("CaptureAreaPicker.swift", "begin"): "capture-area picker",
         ("CaptureWindowChooser.swift", "choose"): "window chooser",
         ("ProductContextViews.swift", "present"): "recording-context window",
-        ("SessionController.swift", "requestUploadConsent"): "upload consent",
+        ("UploadReviewDialog.swift", "requestUploadConsent"): "upload consent",
         ("SessionController.swift", "presentStartFailureAlert"): "Recording did not start",
         ("OnboardingWindow.swift", "focus"): "first-run permissions window",
         ("TranscriptionReviewView.swift", "show"): "transcription review window",
@@ -3782,7 +3801,7 @@ def test_delete_retry_race_and_closing_dialog() -> None:
     snapshots = (ROOT / "ScrumTraceTests" / "MainWindowSnapshotTests.swift").read_text()
 
     # A retry whose manifest and folder are gone is ignored before the in-memory manifest could be written back.
-    run = controller.split("private func runProcessor(")[1].split("private func requestUploadConsent")[0]
+    run = controller.split("private func runProcessor(")[1].split("private func captureShot")[0]
     assert '"reason": "session_missing"' in run
     assert run.index('"session_missing"') < run.index("local = memory")
     assert run.index('"session_missing"') < run.index('AgentLog.event("processor_begin"')
@@ -3818,7 +3837,12 @@ def test_delete_retry_race_and_closing_dialog() -> None:
     # The upload consent alert can stay open while the delete removes the folder, so a retry looks for the folder again
     # right before writing the manifest, and the menu's status line says why nothing ran.
     write_at = run.index("try vault.write(manifest: &local)")
-    assert run.rindex("ignoreRetryOfMissingSession()", 0, write_at) > run.index("requestUploadConsent(destinations: destinations)")
+    assert run.rindex("ignoreRetryOfMissingSession()", 0, write_at) > run.index("if var local")
+    evaluation = (ROOT / "ScrumTrace" / "Processing" / "SessionEvaluation.swift").read_text()
+    after_review = evaluation.split("await reviewUpload(review)")[1].split("try vault.write(manifest: &manifest)")[0]
+    assert "try Task.checkCancellation()" in after_review
+    assert "try vault.requireUsableSession(sessionURL, id: sessionId)" in after_review
+    assert "try vault.loadManifest(id: sessionId)" in after_review
     assert "Recording was deleted" in run
     assert "func testARetryWhoseFolderIsDeletedWhileTheUploadConsentAlertIsOpenWritesNothingBack()" in tests
 
@@ -4076,7 +4100,7 @@ def test_processing_panel_never_loses_a_recording_or_focus() -> None:
     """PROCESSING_PANEL_PLAN.md: one status, two surfaces, Finish later at stage boundaries, stage names in the log."""
     model = (ROOT / "ScrumTrace" / "Processing" / "ProcessingStatus.swift").read_text()
     controller = (ROOT / "ScrumTrace" / "Processing" / "SessionController.swift").read_text()
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
+    processor = pipeline_source()
     speech = (ROOT / "ScrumTrace" / "Speech" / "WhisperTranscriber.swift").read_text()
     panel = (ROOT / "ScrumTrace" / "UI" / "ProcessingPanelWindow.swift").read_text()
     view = (ROOT / "ScrumTrace" / "UI" / "ProcessingPanelView.swift").read_text()
@@ -4114,14 +4138,15 @@ def test_processing_panel_never_loses_a_recording_or_focus() -> None:
     assert '"processor_deferred"' in controller
     assert "isRunning && current != .packaging && record(for: .packaging) == nil" in model
     process = processor.split("    func process(")[1].split("func updateSpeakers(")[0]
-    assert "try Task.checkCancellation()" in process.split("let transcribed = try await transcribe(")[1].split("var transcript = transcribed.transcript")[0]
+    assert process.index("await speech.prepare(") < process.index("let slices = slicer.slice(") < process.index("await evaluation.run(")
+    assert "try Task.checkCancellation()" in processor.split("let transcribed = try await transcribe(")[1].split("var transcript = transcribed.transcript")[0]
     assert process.index("try Task.checkCancellation()") < process.index("let slices = slicer.slice(")
     slice_loop = process.split("for (index, slice) in slices.enumerated()")[1].split("manifest.slices = exported")[0]
     assert "try Task.checkCancellation()" in slice_loop
     assert "} catch is CancellationError {" in slice_loop
-    eval_loop = process.split("for (index, slice) in toRun.enumerated()")[1].split("manifest.slices = updatedSlices.sorted")[0]
+    eval_loop = processor.split("for (index, slice) in toRun.enumerated()")[1].split("manifest.slices = updatedSlices.sorted")[0]
     assert eval_loop.index("await self.evaluateSlice(") < eval_loop.index("try Task.checkCancellation()\n                    updatedSlices.append")
-    packaging = process.split("packagingStartedAt = Date()")[0]
+    packaging = process.split("delivery.packagingStartedAt = Date()")[0]
     assert packaging.rstrip().endswith("try Task.checkCancellation()")
     assert "await onEvent(.stage(.packaging))" in process
     transcribe = processor.split("private func transcribe(")[1].split("private func loadTranscript")[0]

@@ -311,17 +311,22 @@ private func isMissingEntry(_ url: URL) -> Bool {
 /// Loads one manifest for the index. Tests inject a counting loader.
 typealias SessionManifestLoader = @Sendable (SessionVault, String) throws -> SessionManifest
 
-/// Manifest size and modification time from `lstat`. An unchanged stamp reuses the cached row.
+/// Include identities so a replacement with an identical size and date cannot
+/// inherit a cached row or be removed on the strength of the old manifest.
 struct SessionManifestStamp: Sendable, Hashable {
+    let folder: SessionFolderIdentity
+    let inode: ino_t
     let byteCount: Int64
     let modifiedSeconds: Int
     let modifiedNanoseconds: Int
 
     /// Nil unless `session.manifest.json` is a regular file, not a symlink.
     static func read(sessionURL: URL) -> SessionManifestStamp? {
-        guard let info = lstatInfo(sessionURL.appendingPathComponent(ScrumTracePath.manifest)),
+        guard let folder = SessionFolderIdentity.read(sessionURL),
+              let info = lstatInfo(sessionURL.appendingPathComponent(ScrumTracePath.manifest)),
               (info.st_mode & S_IFMT) == S_IFREG else { return nil }
         return SessionManifestStamp(
+            folder: folder, inode: info.st_ino,
             byteCount: Int64(info.st_size),
             modifiedSeconds: Int(info.st_mtimespec.tv_sec),
             modifiedNanoseconds: Int(info.st_mtimespec.tv_nsec)
@@ -411,7 +416,7 @@ struct SessionArchiveTotal: Sendable {
 }
 
 /// A directory's device and inode, so two spellings of one folder compare equal.
-private struct SessionFolderIdentity: Equatable {
+struct SessionFolderIdentity: Sendable, Hashable {
     let device: dev_t
     let inode: ino_t
 
@@ -458,6 +463,7 @@ extension SessionVault {
     /// folder when `previous.seenIds` is nil (a one-off listing with no next pass).
     func scanSessionIndex(
         reusing previous: SessionIndexCache,
+        cleanup: SessionCleanup? = nil,
         loadManifest: SessionManifestLoader
     ) -> SessionIndexScan {
         let ids = listedSessionIds()
@@ -467,11 +473,11 @@ extension SessionVault {
         for id in ids {
             let session = sessionURL(id: id)
             // Stat before decoding: a manifest replaced in between gets a newer stamp next time.
-            let stamp = SessionManifestStamp.read(sessionURL: session)
+            var stamp = SessionManifestStamp.read(sessionURL: session)
             let manifestURL = session.appendingPathComponent(ScrumTracePath.manifest)
             // A link or a folder in the manifest's place is not missing; it is unreadable.
             let missingAtStat = stamp == nil && isMissingEntry(manifestURL)
-            let row: SessionIndexCache.Row
+            var row: SessionIndexCache.Row
             if let stamp, let cached = previous.items[id], cached.stamp == stamp {
                 row = cached.row
             } else {
@@ -479,6 +485,19 @@ extension SessionVault {
                 if row == .unreadable(reason: SessionEntry.notReadable), missingAtStat || isMissingEntry(manifestURL) {
                     if isMissingEntry(session) { continue }
                     if let seen = previous.seenIds, !seen.contains(id) { continue }
+                }
+            }
+            if let cleanup, let original = stamp, case .summary(let summary) = row {
+                if pruneIndexedSession(summary, stamp: original, cleanup: cleanup) {
+                    cache.seenIds?.remove(id)
+                    continue
+                }
+                // A recorder or a retry can replace a manifest mid-pass. Publish
+                // the fresh row, without nominating its replacement for deletion.
+                stamp = SessionManifestStamp.read(sessionURL: session)
+                if stamp != original {
+                    if isMissingEntry(session) { continue }
+                    row = indexRow(id: id, loadManifest: loadManifest)
                 }
             }
             switch row {
@@ -584,7 +603,11 @@ extension SessionVault {
     /// folder, not a symlink, `ExportRel.removeOwnedSessionFolder`), and refuses a session named by a
     /// live `recording.lock`. Callers also refuse the controller's active session. Throws when any of
     /// the folder is left on disk; a partly wiped folder is put back under its id so the list shows it.
-    func deleteSession(id: String, recordingLockURL: URL = AgentLog.recordingLockURL) throws {
+    func deleteSession(
+        id: String,
+        recordingLockURL: URL = AgentLog.recordingLockURL,
+        expectedStamp: SessionManifestStamp? = nil
+    ) throws {
         guard Self.isValidSessionId(id) else {
             throw SessionVaultError.writeFailed("invalid session id")
         }
@@ -604,6 +627,9 @@ extension SessionVault {
         }
         if isNamedByLiveRecordingLock(folder, id: id, recordingLockURL: recordingLockURL) {
             throw SessionVaultError.writeFailed("session is live")
+        }
+        if let expectedStamp, SessionManifestStamp.read(sessionURL: session) != expectedStamp {
+            throw SessionVaultError.writeFailed("session changed during cleanup")
         }
         ExportRel.removeOwnedSessionFolder(sessionURL: session, sessionsRoot: rootURL)
         let leftBehind = restoreUndeletedFolder(folder, id: id)
@@ -685,6 +711,7 @@ final class SessionLibrary: ObservableObject {
     private var tracksArchiveBytes = false
     /// The newest refresh. Only it can publish, so a total asked for before the first scan waits for it.
     private var latestRefresh: Task<Void, Never>?
+    private var launchRefresh: Task<Void, Never>?
     /// A total was asked for before any scan published. The scan that publishes measures it, even when it
     /// finds no session.
     private var isArchiveTotalWaitingForScan = false
@@ -704,7 +731,11 @@ final class SessionLibrary: ObservableObject {
     /// asked for the archive total, the returned task also waits for the total to catch up. The first
     /// scan that publishes measures a total asked for earlier, even when it lists no session.
     @discardableResult
-    func refresh() -> Task<Void, Never> {
+    func refresh(launchRetentionDays: Int? = nil) -> Task<Void, Never> {
+        // The first window and the menu can ask for data before cleanup has finished.
+        // Join that pass so an older row can never be published over a deletion.
+        if let launchRefresh { return launchRefresh }
+        let cleanup = launchRetentionDays.map { SessionCleanup(retentionDays: $0, pruneAbandonedStarts: true) }
         refreshGeneration += 1
         let generation = refreshGeneration
         if !hasPublishedScan, !isLoading {
@@ -715,9 +746,10 @@ final class SessionLibrary: ObservableObject {
         let loadManifest = loadManifest
         let task = Task { @MainActor [weak self] in
             let scan = await Task.detached(priority: .utility) {
-                vault.scanSessionIndex(reusing: previous, loadManifest: loadManifest)
+                vault.scanSessionIndex(reusing: previous, cleanup: cleanup, loadManifest: loadManifest)
             }.value
             guard let self, generation == self.refreshGeneration else { return }
+            self.launchRefresh = nil
             self.cache = scan.cache
             self.hasPublishedScan = true
             if self.isLoading {
@@ -733,6 +765,7 @@ final class SessionLibrary: ObservableObject {
                 await self.loadTotalArchiveBytes().value
             }
         }
+        if cleanup != nil { launchRefresh = task }
         latestRefresh = task
         return task
     }

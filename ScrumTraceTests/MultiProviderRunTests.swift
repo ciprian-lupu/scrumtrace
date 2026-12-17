@@ -47,7 +47,7 @@ final class MultiProviderRunTests: XCTestCase {
     var manifest: SessionManifest!
     var transcript: FullTranscript!
     private var recorder: ComparisonRecorder!
-    var processor: SessionProcessor!
+    var processor: SessionEvaluation!
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("comparison-tests-\(UUID().uuidString)")
@@ -65,13 +65,13 @@ final class MultiProviderRunTests: XCTestCase {
         let recorder = recorder!
         // One attempt per call: these tests pin what a failed pair leaves behind and how Retry Analysis resumes it.
         // The automatic retry inside a run has its own tests at the end of this file.
-        processor = SessionProcessor(vault: vault, transcriber: WhisperTranscriber(), retryPolicy: .none, providerFactory: {
+        processor = SessionEvaluation(vault: vault, retryPolicy: .none, providerFactory: {
             RecordingComparisonProvider(kind: $0.kind, model: $0.model, recorder: recorder)
         })
     }
-    private func retryingProcessor(_ policy: ProviderRetryPolicy, sleeps: RetrySleepLog) -> SessionProcessor {
+    private func retryingProcessor(_ policy: ProviderRetryPolicy, sleeps: RetrySleepLog) -> SessionEvaluation {
         let recorder: ComparisonRecorder = self.recorder
-        return SessionProcessor(vault: vault, transcriber: WhisperTranscriber(), retryPolicy: policy,
+        return SessionEvaluation(vault: vault, retryPolicy: policy,
             retrySleep: { await sleeps.add($0) },
             providerFactory: { RecordingComparisonProvider(kind: $0.kind, model: $0.model, recorder: recorder) })
     }
@@ -83,7 +83,7 @@ final class MultiProviderRunTests: XCTestCase {
         AIServiceConfiguration(service: SavedAIConnection(id: id, name: id, provider: kind, baseURL: "https://example.invalid", model: id),
             configuration: AIProviderConfiguration(kind: kind, baseURL: "https://example.invalid", model: id, apiKey: key, acceptsText: true, acceptsImages: true, acceptsVideo: false))
     }
-    func run(_ services: [AIServiceConfiguration], using other: SessionProcessor? = nil) async throws {
+    func run(_ services: [AIServiceConfiguration], using other: SessionEvaluation? = nil) async throws {
         manifest.uploadConsent = UploadConsent(approved: true, approvedAt: Date(), provider: "", endpoint: "", model: "", includesClipAudio: false, includesClipVideo: false, includesStills: true, destinations: services.map(\.destination))
         try await (other ?? processor!).evaluateComparison(manifest: &manifest, transcript: transcript,
             sessionURL: vault.sessionURL(id: manifest.sessionId), services: services) { _, _ in }
@@ -235,6 +235,109 @@ final class MultiProviderRunTests: XCTestCase {
         XCTAssertFalse(html.contains("Highlights from the selected evidence"))
         manifest.tasks = []
         XCTAssertTrue(SessionBriefRenderer().render(manifest: manifest, excerpts: [:], sessionURL: url).contains(fingerprint))
+    }
+
+    @MainActor
+    func testBatchReviewPrecedesAnySendAndEvaluationIsDurableBeforeProgress() async throws {
+        let sessionVault = try XCTUnwrap(vault)
+        let session = manifest.sessionId
+        let first = service("first")
+        manifest.complete(.transcribing)
+        manifest.complete(.slicing)
+        manifest.begin(.slicing)
+        try sessionVault.write(manifest: &manifest)
+        var timing = PipelineTiming()
+        var observed: PipelineStatus?
+        try await processor.run(manifest: &manifest, transcript: transcript, timing: &timing,
+            configuration: first.configuration, serviceConfigurations: [first], localOnly: false,
+            reviewUpload: { review in
+                XCTAssertEqual(review.entries.count, 2)
+                let stored = try? sessionVault.loadManifest(id: session)
+                XCTAssertEqual(stored?.pipelineStatus, .slicing)
+                XCTAssertFalse(stored?.uploadConsent.approved ?? true)
+                XCTAssertTrue(stored?.slices.allSatisfy { $0.serviceEvaluations.isEmpty } == true)
+                return review.decision(approved: true)
+            }, onProgress: { _, _ in }, onStatus: { _, _ in }, onEvent: { event in
+                if case .stage(.evaluating) = event {
+                    observed = try? sessionVault.loadManifest(id: session).pipelineStatus
+                }
+            })
+        XCTAssertEqual(observed, .evaluating)
+        let calls = await recorder.recorded()
+        XCTAssertEqual(calls.count, 2)
+    }
+
+    @MainActor
+    func testUploadPreviewIsVisibleAndOnlyAnExplicitApprovalAuthorizesSending() throws {
+        let review = try processor.uploadReview(manifest: manifest, transcript: transcript,
+            sessionURL: vault.sessionURL(id: manifest.sessionId), services: [service("first"), service("second")])
+        let alert = UploadReviewDialog.makeAlert(review)
+        alert.layout()
+        let preview = try XCTUnwrap(alert.accessoryView)
+        XCTAssertGreaterThan(preview.frame.height, 150)
+        XCTAssertTrue(alert.informativeText.contains("No audio or video"))
+        XCTAssertEqual(alert.buttons.map(\.title), ["Local export only", "Approve upload"])
+        XCTAssertEqual(alert.buttons.first?.keyEquivalent, "\r")
+        XCTAssertFalse(UploadReviewDialog.answer(to: review, response: .alertFirstButtonReturn).approved)
+        XCTAssertFalse(UploadReviewDialog.answer(to: review, response: .abort).approved)
+        let explicit = UploadReviewDialog.answer(to: review, response: .alertSecondButtonReturn)
+        XCTAssertTrue(explicit.approved)
+        XCTAssertEqual(explicit.reviewedInputs?.count, 2)
+        XCTAssertFalse(explicit.includesClipVideo)
+        XCTAssertFalse(explicit.includesClipAudio)
+    }
+
+    func testReviewShowsOnlyPendingDestinationsAndExactlyTheInputsReceived() async throws {
+        let sessionURL = vault.sessionURL(id: manifest.sessionId)
+        let imageURL = sessionURL.appendingPathComponent("export/test.png")
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        for x in 0..<16 { for y in 0..<16 { rep.setColor(.red, atX: x, y: y) } }
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: imageURL)
+        manifest.slices[0].stills = ["export/test.png"]
+        let services = [service("first"), service("second")]
+        try await run([services[0]])
+        let review = try processor.uploadReview(manifest: manifest, transcript: transcript, sessionURL: sessionURL,
+                                                services: services)
+        XCTAssertEqual(review.entries.count, 2)
+        let entry = try XCTUnwrap(review.entries.first)
+        XCTAssertEqual(entry.destinations, [services[1].destination])
+        XCTAssertTrue(entry.input.userPrompt.contains("We should fix this screen."))
+        XCTAssertFalse(entry.input.userPrompt.contains("second change"))
+        let jpeg = try XCTUnwrap(entry.input.images.first)
+        XCTAssertEqual(jpeg.mime, "image/jpeg")
+        XCTAssertEqual(Data(base64Encoded: jpeg.base64)?.prefix(2), Data([0xff, 0xd8]))
+        try review.apply(review.decision(approved: true), to: &manifest)
+        try await processor.evaluateComparison(manifest: &manifest, transcript: transcript, sessionURL: sessionURL,
+                                                services: services, onStatus: { _, _ in })
+        let calls = await recorder.recorded()
+        XCTAssertEqual(calls.count, 4)
+        for (pair, item) in zip(calls.suffix(2), review.entries) {
+            XCTAssertEqual(pair.1.systemPrompt, item.input.systemPrompt)
+            XCTAssertEqual(pair.1.userPrompt, item.input.userPrompt)
+            XCTAssertEqual(pair.1.imagePayloads, item.input.images)
+            XCTAssertNil(pair.1.clipURL)
+        }
+        let saved = try vault.loadManifest(id: manifest.sessionId)
+        XCTAssertFalse(review.requiresDecision(saved.uploadConsent))
+    }
+
+    func testChangedTextAfterReviewCannotLeaveTheMacEvenWithApproval() async throws {
+        let url = vault.sessionURL(id: manifest.sessionId)
+        let services = [service("reviewed")]
+        let review = try processor.uploadReview(manifest: manifest, transcript: transcript, sessionURL: url, services: services)
+        try review.apply(review.decision(approved: true), to: &manifest)
+        transcript.segments[0].text = "Changed after approval"
+        let changed = try processor.uploadReview(manifest: manifest, transcript: transcript, sessionURL: url, services: services)
+        XCTAssertTrue(changed.requiresDecision(manifest.uploadConsent))
+        XCTAssertFalse(changed.requiresDecision(review.decision(approved: false)))
+        try await processor.evaluateComparison(manifest: &manifest, transcript: transcript, sessionURL: url,
+                                                services: services, onStatus: { _, _ in })
+        let sent = await recorder.recorded()
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?.1.slice.sliceId, "slice-1")
+        XCTAssertEqual(manifest.slices[0].serviceEvaluations.first?.diagnostic, "comparison_input_changed")
     }
 
     func testCanonicalJPEGIsFrozenAndByteChangesChangeDigest() async throws {

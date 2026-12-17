@@ -70,7 +70,7 @@ final class ProcessingPanelWindow: NSPanel {
     /// What the panel last drew, so tests can read it without a view tree.
     private(set) var state: ProcessingPanelState?
 
-    init(controller: SessionController, defaults: UserDefaults = .standard) {
+    init(controller: SessionController, defaults: UserDefaults = AppStoragePaths.defaults) {
         self.controller = controller
         self.defaults = defaults
         super.init(

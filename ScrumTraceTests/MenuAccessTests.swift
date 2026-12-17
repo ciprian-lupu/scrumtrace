@@ -4,59 +4,65 @@ import XCTest
 
 final class MenuAccessTests: XCTestCase {
     @MainActor
-    func testRecordingOutcomesDistinguishInactiveStagesAndAvailableExports() throws {
-        try withController { controller in
-            var manifest = try controller.vault.createSession(product: .empty).manifest
-            for status in [PipelineStatus.transcribing, .slicing, .evaluating, .synthesizing] {
-                manifest.fixtureStatus = status
-                XCTAssertTrue(MenuBarController.recordingLabel(manifest).hasSuffix("Incomplete · retry"))
-                XCTAssertTrue(MenuBarController.recordingLabel(manifest, isActive: true).hasSuffix(PipelineStatusOrder.label(status)))
-            }
-            for status in [PipelineStatus.recording, .paused] {
-                XCTAssertEqual(RecordingStatusText.label(status), "Interrupted")
-                XCTAssertEqual(RecordingStatusText.label(status, isActive: true), PipelineStatusOrder.label(status))
-            }
-            manifest.fixtureStatus = .offlineFailed
-            manifest.complete(.synthesizing)
-            try controller.vault.write(manifest: &manifest)
-            let missing = SessionSummary(manifest: manifest, exportProbe: SessionExportProbe())
-            XCTAssertEqual(RecordingStatusText.label(missing), "Needs attention")
-            XCTAssertFalse(RecordingRowText.unfinishedNote(missing).contains("export is ready"))
-            let ready = SessionSummary(manifest: manifest, exportProbe: SessionExportProbe(hasAgentContext: true, hasBrief: true))
-            XCTAssertEqual(RecordingStatusText.label(ready), "Export ready · AI failed")
-            XCTAssertTrue(RecordingRowText.unfinishedNote(ready).contains("local export is ready"))
-            manifest.fixtureStages = []
-            XCTAssertEqual(RecordingStatusText.label(SessionSummary(manifest: manifest,
-                exportProbe: SessionExportProbe(hasAgentContext: true, hasBrief: true))), "Needs attention")
-
-            let menuBar = MenuBarController(controller: controller, openSettings: {}, openLogs: {})
-            @MainActor func recentTitle() throws -> String {
-                menuBar.menuWillOpen(menuBar.menu)
-                return try XCTUnwrap(menuBar.menu.item(withTitle: "Recent recordings")?.submenu?.items.first?.title)
-            }
-            XCTAssertTrue(try recentTitle().hasSuffix("Needs attention"))
-            let url = controller.vault.sessionURL(id: manifest.sessionId)
-            for relative in [ScrumTracePath.agentContext, ScrumTracePath.sessionBrief] {
-                try ExportRel.writeContainedData(Data("fixture".utf8), relative: relative, sessionURL: url)
-            }
-            XCTAssertTrue(try recentTitle().hasSuffix("Export ready · AI failed"))
-            XCTAssertEqual(RecordingStatusText.label(.completed), "Completed")
+    func testRecordingOutcomesDistinguishInactiveStagesAndAvailableExports() async throws {
+        let controller = try makeController()
+        var manifest = try controller.vault.createSession(product: .empty).manifest
+        for status in [PipelineStatus.transcribing, .slicing, .evaluating, .synthesizing] {
+            manifest.fixtureStatus = status
+            XCTAssertTrue(MenuBarController.recordingLabel(SessionSummary(manifest: manifest, exportProbe: SessionExportProbe())).hasSuffix("Incomplete · retry"))
+            XCTAssertTrue(MenuBarController.recordingLabel(SessionSummary(manifest: manifest, exportProbe: SessionExportProbe()), isActive: true).hasSuffix(PipelineStatusOrder.label(status)))
         }
+        for status in [PipelineStatus.recording, .paused] {
+            XCTAssertEqual(RecordingStatusText.label(status), "Interrupted")
+            XCTAssertEqual(RecordingStatusText.label(status, isActive: true), PipelineStatusOrder.label(status))
+        }
+        manifest.fixtureStatus = .offlineFailed
+        manifest.complete(.synthesizing)
+        try controller.vault.write(manifest: &manifest)
+        let missing = SessionSummary(manifest: manifest, exportProbe: SessionExportProbe())
+        XCTAssertEqual(RecordingStatusText.label(missing), "Needs attention")
+        XCTAssertFalse(RecordingRowText.unfinishedNote(missing).contains("export is ready"))
+        let ready = SessionSummary(manifest: manifest, exportProbe: SessionExportProbe(hasAgentContext: true, hasBrief: true))
+        XCTAssertEqual(RecordingStatusText.label(ready), "Export ready · AI failed")
+        XCTAssertTrue(RecordingRowText.unfinishedNote(ready).contains("local export is ready"))
+        manifest.fixtureStages = []
+        XCTAssertEqual(RecordingStatusText.label(SessionSummary(manifest: manifest,
+            exportProbe: SessionExportProbe(hasAgentContext: true, hasBrief: true))), "Needs attention")
+
+        let menuBar = MenuBarController(controller: controller, openSettings: {}, openLogs: {})
+        @MainActor func recentTitle() throws -> String {
+            menuBar.menuWillOpen(menuBar.menu)
+            return try XCTUnwrap(menuBar.menu.item(withTitle: "Recent recordings")?.submenu?.items.first?.title)
+        }
+        await controller.library.refresh().value
+        XCTAssertTrue(try recentTitle().hasSuffix("Needs attention"))
+        let url = controller.vault.sessionURL(id: manifest.sessionId)
+        for relative in [ScrumTracePath.agentContext, ScrumTracePath.sessionBrief] {
+            try ExportRel.writeContainedData(Data("fixture".utf8), relative: relative, sessionURL: url)
+        }
+        await controller.library.refresh().value
+        XCTAssertTrue(try recentTitle().hasSuffix("Export ready · AI failed"))
+        XCTAssertEqual(RecordingStatusText.label(.completed), "Completed")
     }
 
     @MainActor
     private func withController(_ body: (SessionController) throws -> Void) throws {
+        try body(makeController())
+    }
+
+    @MainActor
+    private func makeController() throws -> SessionController {
         let id = "ScrumTrace.MenuAccessTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         AgentLog.setFileURLForTesting(root.appendingPathComponent("agent.jsonl"))
-        defer {
+        addTeardownBlock {
             AgentLog.setFileURLForTesting(nil)
             defaults.removePersistentDomain(forName: id)
             try? FileManager.default.removeItem(at: root)
         }
         let controller = SessionController(settings: AppSettings(defaults: defaults, keyStore: .empty), vault: SessionVault(rootURL: root))
-        try body(controller)
+        return controller
     }
 
     func testUpdateCheckDistinguishesUnpublishedAndFailedReleases() {
@@ -210,36 +216,53 @@ final class MenuAccessTests: XCTestCase {
     }
 
     @MainActor
-    func testRecentRecordingsUseOnlyMetadataAndBindActionsToTheRightRecording() throws {
-        try withController { controller in
-            var sessions: [SessionManifest] = []
-            for index in 0..<6 {
-                var manifest = try controller.vault.createSession(product: .empty).manifest
-                manifest.createdAt = Date(timeIntervalSince1970: 1_700_000_000 + Double(index * 60))
-                manifest.duration.mediaSeconds = 125
-                manifest.productContext.appName = "PRIVATE-CONTEXT-NOT-FOR-MENU"
-                try controller.vault.write(manifest: &manifest)
-                sessions.append(manifest)
-            }
-            controller.lastSessionId = sessions.last?.sessionId
-            let menuBar = MenuBarController(controller: controller, openSettings: {}, openLogs: {})
-            let recent = try XCTUnwrap(menuBar.menu.item(withTitle: "Recent recordings")?.submenu)
-            let rows = recent.items.filter { $0.submenu != nil }
-            XCTAssertEqual(rows.count, 5)
-            for (row, session) in zip(rows, sessions.reversed()) {
-                XCTAssertTrue(row.title.contains("02:05"))
-                XCTAssertFalse(row.title.contains(session.sessionId))
-                XCTAssertFalse(row.title.contains(session.productContext.appName))
-                let submenu = try XCTUnwrap(row.submenu)
-                XCTAssertFalse(submenu.autoenablesItems)
-                for item in submenu.items where item.action != nil {
-                    XCTAssertEqual(item.representedObject as? String, session.sessionId)
-                }
-            }
-            var invalid = sessions[0]
-            invalid.duration.mediaSeconds = .infinity
-            XCTAssertTrue(MenuBarController.recordingLabel(invalid).contains(" · — · "))
+    func testRecentRecordingsShowsCheckingUntilTheFirstIndexPublishes() async throws {
+        let controller = try makeController()
+        let launch = controller.prepareForLaunch()
+        let menu = MenuBarController(controller: controller, openSettings: {}, openLogs: {})
+        let recent = try XCTUnwrap(menu.menu.item(withTitle: "Recent recordings")?.submenu)
+        XCTAssertNotNil(recent.item(withTitle: "Checking recordings…"))
+        XCTAssertNil(recent.item(withTitle: "No recordings yet"))
+        await launch.value
+        menu.menuWillOpen(menu.menu)
+        defer { menu.menuDidClose(menu.menu) }
+        XCTAssertNotNil(menu.menu.item(withTitle: "Recent recordings")?.submenu?.item(withTitle: "No recordings yet"))
+    }
+
+    @MainActor
+    func testRecentRecordingsUseOnlyMetadataAndBindActionsToTheRightRecording() async throws {
+        let controller = try makeController()
+        var sessions: [SessionManifest] = []
+        for index in 0..<6 {
+            var manifest = try controller.vault.createSession(product: .empty).manifest
+            manifest.createdAt = Date(timeIntervalSince1970: 1_700_000_000 + Double(index * 60))
+            manifest.duration.mediaSeconds = 125
+            manifest.productContext.appName = "PRIVATE-CONTEXT-NOT-FOR-MENU"
+            try controller.vault.write(manifest: &manifest)
+            sessions.append(manifest)
         }
+        await controller.library.refresh().value
+        // A newly created directory is not published until a subsequent refresh.
+        // Building the AppKit menu must never synchronously enumerate it.
+        _ = try controller.vault.createSession(product: .empty)
+        controller.lastSessionId = sessions.last?.sessionId
+        let menuBar = MenuBarController(controller: controller, openSettings: {}, openLogs: {})
+        let recent = try XCTUnwrap(menuBar.menu.item(withTitle: "Recent recordings")?.submenu)
+        let rows = recent.items.filter { $0.submenu != nil }
+        XCTAssertEqual(rows.count, 5)
+        for (row, session) in zip(rows, sessions.reversed()) {
+            XCTAssertTrue(row.title.contains("02:05"))
+            XCTAssertFalse(row.title.contains(session.sessionId))
+            XCTAssertFalse(row.title.contains(session.productContext.appName))
+            let submenu = try XCTUnwrap(row.submenu)
+            XCTAssertFalse(submenu.autoenablesItems)
+            for item in submenu.items where item.action != nil {
+                XCTAssertEqual(item.representedObject as? String, session.sessionId)
+            }
+        }
+        var invalid = sessions[0]
+        invalid.duration.mediaSeconds = .infinity
+        XCTAssertTrue(MenuBarController.recordingLabel(SessionSummary(manifest: invalid, exportProbe: SessionExportProbe())).contains(" · — · "))
     }
 
     @MainActor

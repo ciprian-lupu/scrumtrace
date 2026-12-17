@@ -119,7 +119,7 @@ enum LicenseStore {
     }
 
     private static var supportURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        (AppStoragePaths.testDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
             .appendingPathComponent("ScrumTrace", isDirectory: true)
     }
 

@@ -109,6 +109,7 @@ final class SessionController: ObservableObject {
     let clock = ClockSynchronizer()
 
     private var recorder: SessionRecorder?
+    var audioMeters: RecordingAudioMeters { recorder?.audioMeters ?? RecordingAudioMeters() }
     /// The window the current recording is limited to. Nil records the capture area.
     private var recordingWindow: CaptureWindowTarget?
     /// Display and region modes: the display pinned at Start. Shots read it; nil in window mode.
@@ -185,24 +186,45 @@ final class SessionController: ObservableObject {
                 self?.handleCaptureStreamFailure(message)
             }
         }
-        vault.pruneAbandonedStarts()
-        if let recent = vault.recentSessions(limit: 1).first {
+    }
+
+    private(set) lazy var library = SessionLibrary(vault: vault)
+    private var launchTask: Task<Void, Never>?
+    private(set) var isCheckingRecordings = false
+
+    /// Reserve the same busy state used by transfers before any hotkey or Start
+    /// action can create an empty folder. Only the launch pass may remove rows.
+    func prepareForLaunch() -> Task<Void, Never> {
+        if let launchTask { return launchTask }
+        guard canChangeCaptureSettings else { return Task {} }
+        isCheckingRecordings = true
+        statusLine = "Checking recordings…"
+        isBusy = true
+        let scan = library.refresh(launchRetentionDays: settings.retentionDays)
+        let task = Task { @MainActor in
+            await scan.value
+            let recent = library.entries.lazy.compactMap(\.summary).first
+            var incomplete = false
+            if let recent, recent.pipelineStatus == .transcribing, !recent.lifecycle.isDone(.transcribing) {
+                let url = vault.sessionURL(id: recent.sessionId)
+                incomplete = await Task.detached(priority: .utility) {
+                    PipelineTiming.load(sessionURL: url)?.whisperIncomplete == true
+                }.value
+            }
+            isCheckingRecordings = false
+            isBusy = false
+            statusLine = "Ready"
+            guard let recent else { return }
             lastSessionId = recent.sessionId
             let lifecycle = recent.lifecycle
             if lifecycle.isUnfinished {
-                let sessionURL = vault.sessionURL(id: recent.sessionId)
-                // The timing file is read only when it can matter, as before.
-                let facts = ArchiveFacts(
-                    lastTranscriptionPassFailed: lifecycle.status == .transcribing && !lifecycle.isDone(.transcribing)
-                        && PipelineTiming.load(sessionURL: sessionURL)?.whisperIncomplete == true
-                )
+                let facts = ArchiveFacts(lastTranscriptionPassFailed: incomplete)
                 if lifecycle.awaitsTranscriptionRetry(facts) {
                     statusLine = "Transcription is incomplete — Retry Analysis to try again"
                 } else if lifecycle.isInterrupted {
                     statusLine = "Recording was interrupted — Retry Analysis processes what was captured"
                 } else if lifecycle.status == .offlineFailed {
-                    let probe = SessionExportProbe.probe(sessionURL: sessionURL)
-                    statusLine = lifecycle.isExportReady(ArchiveFacts(probe))
+                    statusLine = lifecycle.isExportReady(recent.archiveFacts)
                         ? "Export is ready — AI analysis needs review; Retry Analysis to try again"
                         : "Recording needs attention — Retry Analysis to try again"
                 } else {
@@ -214,6 +236,8 @@ final class SessionController: ObservableObject {
                 }
             }
         }
+        launchTask = task
+        return task
     }
 
     /// The newest session when a previous process died mid-pipeline (the app was quit, killed or reinstalled while
@@ -288,7 +312,7 @@ final class SessionController: ObservableObject {
     /// The recording pill. A pipeline run shows the processing panel instead; other busy work (a transfer, a speaker
     /// update, a Codex archive copy) keeps the pill with its status line.
     var hudShouldShow: Bool {
-        (isRecording || startInFlight || (isBusy && processing?.isRunning != true)) && !suppressHUD
+        (isRecording || startInFlight || (isBusy && !isCheckingRecordings && processing?.isRunning != true)) && !suppressHUD
     }
 
     // MARK: Processing panel
@@ -520,7 +544,9 @@ final class SessionController: ObservableObject {
         }
     }
 
-    func pin() {
+    func pin() { pin(category: nil) }
+
+    func pin(category: PinCategory?) {
         if !isRecording {
             AgentLog.event("pin_ignored", ["reason": "not_recording"])
         }
@@ -533,8 +559,10 @@ final class SessionController: ObservableObject {
         pinTimes.append(media)
         pinTimesSessionId = manifest?.sessionId
         AgentLog.event("pin_ok", ["t_media": String(format: "%.2f", media)])
-        log(.pin, ["t_media": String(format: "%.2f", media)])
-        statusLine = "Pinned \(Self.clock(media))"
+        var payload = ["t_media": String(format: "%.2f", media)]
+        payload["category"] = category?.rawValue
+        log(.pin, payload)
+        statusLine = "\(category?.title ?? "Pinned") \(Self.clock(media))"
         flashStatus()
     }
 
@@ -730,8 +758,8 @@ final class SessionController: ObservableObject {
     }
 
     /// Reopens private comparison evidence without starting a new request.
-    /// It deliberately renders a compact preview only; archive run files never
-    /// enter export/ until a timestamped choice is promoted and reprocessed.
+    /// Results share a playback clock. Only a manually promoted timed result
+    /// can replace the primary transcript used for subsequent exports.
     func reviewTranscriptions(sessionId: String) {
         #if os(macOS)
         guard canChangeCaptureSettings else { statusLine = "Wait for recording or analysis to finish."; return }
@@ -921,26 +949,16 @@ final class SessionController: ObservableObject {
         isBusy = false
         statusLine = "Stopped"
         // Close the movie/WAV before the process is killed. Do not start Whisper/AI.
-        let lock = DispatchSemaphore(value: 0)
-        let stopBox = HaltStopBox()
-        Task.detached {
-            do {
-                try await rec?.stop()
-            } catch {
-                stopBox.message = error.localizedDescription
-            }
-            lock.signal()
-        }
-        let waitResult = lock.wait(timeout: .now() + 5)
-        if let message = stopBox.message {
+        switch CaptureCoordinator.finishForQuit(rec) {
+        case .failed(let message):
             lastError = message
             AgentLog.event("halt_stop_fail", ["error": AgentLog.sanitize(message)])
             log(.error, ["reason": "quit-stop", "error": message])
-        } else if waitResult == .timedOut {
+        case .timedOut:
             lastError = "Quit wait for movie close timed out."
             AgentLog.event("halt_stop_timeout", [:])
             log(.error, ["reason": "quit-stop-timeout"])
-        } else {
+        case .closed:
             AgentLog.event("halt_stop_ok", [:])
             // The movie and WAV are closed: the next launch finishes this recording on its own.
             persistInterruptedCapture(captureClosed: true)
@@ -1200,25 +1218,18 @@ final class SessionController: ObservableObject {
         AgentLog.event("stop_requested", ["session": manifest?.sessionId ?? ""])
         privacy.stop()
         sampler.isSuspended = true
-        // Freeze writers immediately without resuming a paused session (C1).
-        recorder?.freezeWriters()
-        NotificationCenter.default.post(name: .scrumTraceCaptureGate, object: CaptureSessionState.paused)
-        NotificationCenter.default.post(name: .scrumTraceSessionEnding, object: nil)
-        phase = .transcribing
-        do {
-            if let recorder {
-                try await Self.stopWithTimeout(recorder)
-            }
+        let result = await CaptureCoordinator.finish(recorder) {
+            NotificationCenter.default.post(name: .scrumTraceCaptureGate, object: CaptureSessionState.paused)
+            NotificationCenter.default.post(name: .scrumTraceSessionEnding, object: nil)
+            phase = .transcribing
+        }
+        if let message = result.closeError {
+            lastError = message
+            AgentLog.event("stop_capture_fail", ["error": AgentLog.sanitize(message)])
+        } else {
             AgentLog.event("stop_capture_ok", ["session": manifest?.sessionId ?? ""])
-        } catch {
-            lastError = error.localizedDescription
-            AgentLog.event("stop_capture_fail", ["error": AgentLog.sanitize(error.localizedDescription)])
         }
-        do {
-            try recorder?.reclaimLiveCaptureIfRewritten()
-        } catch {
-            lastError = error.localizedDescription
-        }
+        if let message = result.reclaimError { lastError = message }
         hudTimer?.invalidate()
         hudTimer = nil
         metadataTimer?.invalidate()
@@ -1252,42 +1263,6 @@ final class SessionController: ObservableObject {
         recorder = nil
         captureFreeze.attach(nil)
         AgentLog.setRecording(false, sessionId: nil)
-    }
-
-    static let stopCaptureTimeoutSeconds: TimeInterval = 30
-
-    /// `SCStream.stopCapture` / `finishWriting` have no deadline of their own. A
-    /// hung teardown must not leave the HUD on "Stopping capture" with Start and
-    /// Retry disabled forever; processing continues on whatever reached disk.
-    private static func stopWithTimeout(_ recorder: SessionRecorder) async throws {
-        // Not a task group: `stop()` ends in a non-cancellable finishWriting
-        // continuation, and a group would keep waiting on it after cancelAll().
-        let outcome: Result<Void, Error> = await withCheckedContinuation { continuation in
-            let once = StopResumeOnce()
-            Task.detached {
-                do {
-                    try await recorder.stop()
-                    once.resume(continuation, .success(()))
-                } catch {
-                    once.resume(continuation, .failure(error))
-                }
-            }
-            Task.detached {
-                try? await Task.sleep(nanoseconds: UInt64(stopCaptureTimeoutSeconds * 1_000_000_000))
-                let fired = once.resume(continuation, .failure(NSError(
-                    domain: "ScrumTrace",
-                    code: 13,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "Capture teardown timed out after \(Int(stopCaptureTimeoutSeconds))s; processing what was written."
-                    ]
-                )))
-                if fired {
-                    AgentLog.event("stop_capture_timeout", ["seconds": String(Int(stopCaptureTimeoutSeconds))])
-                }
-            }
-        }
-        try outcome.get()
     }
 
     /// True while anything sits at the session folder's path, a link included: `lstat`, never following it.
@@ -1376,35 +1351,6 @@ final class SessionController: ObservableObject {
             let services = localOnly ? [] : settings.comparisonServiceConfigurations
             if var local {
                 local.includeFullTranscriptInZip = settings.includeFullTranscriptInZip
-                let destinations = services.map(\.destination)
-                let canUseService = services.contains { $0.configuration.kind.usesSubscription || !$0.configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                // Without a key or subscription service, nothing can leave this Mac; asking a first-time
-                // local-only user to approve an upload would only confuse them.
-                if localOnly {
-                    // Preserve the session's explicit consent record, but bypass
-                    // every provider/consent branch for this local regeneration.
-                } else if services.isEmpty {
-                    local.uploadConsent = .denied
-                } else if !canUseService {
-                    local.uploadConsent.approved = false
-                    AgentLog.event("consent_skipped", ["reason": "key_missing"])
-                } else if local.uploadConsent.needsReprompt(destinations: destinations) {
-                    let previous = local.uploadConsent
-                    let askedBefore = !previous.destinations.isEmpty || !previous.provider.isEmpty
-                    local.uploadConsent = uploadConsentPromptForTesting?() ?? requestUploadConsent(destinations: destinations)
-                    if local.uploadConsent.approved && askedBefore && (previous.needsReprompt(destinations: destinations)
-                        || previous.includesClipVideo != local.uploadConsent.includesClipVideo) {
-                        local.invalidate(from: .evaluating)
-                        let unchanged = Set(destinations.filter { previous.destinations.contains($0) }.map(\.serviceId))
-                        local.tasks.removeAll { !unchanged.contains($0.serviceId ?? "") }
-                        for index in local.slices.indices {
-                            local.slices[index].analysisStatus = .pending
-                            local.slices[index].serviceEvaluations.removeAll { !unchanged.contains($0.serviceId) }
-                        }
-                    }
-                }
-                // The upload consent alert above can stay open while the window's delete removes the folder, and writing
-                // the manifest would create the folder again, so a retry looks for it once more right before the write.
                 if ignoreRetryOfMissingSession() { return }
                 try vault.write(manifest: &local)
                 manifest = local
@@ -1466,6 +1412,10 @@ final class SessionController: ObservableObject {
                 whisperSource: localTarget.source,
                 identifySpeakers: settings.identifySpeakers,
                 localOnly: localOnly,
+                reviewUpload: { [weak self] review in
+                    guard let self else { return .denied }
+                    return self.uploadConsentPromptForTesting?() ?? UploadReviewDialog.requestUploadConsent(review)
+                },
                 onProgress: { [weak self] message, fraction in
                     self?.reportProcessingProgress(message, fraction: fraction)
                 },
@@ -1508,6 +1458,10 @@ final class SessionController: ObservableObject {
             ])
             finishProcessing(.deferred, sessionId: sessionId)
         } catch {
+            if ignoreRetryOfMissingSession() {
+                phase = .idle
+                return
+            }
             lastError = error.localizedDescription
             phase = .offlineFailed
             statusLine = error.localizedDescription
@@ -1517,50 +1471,6 @@ final class SessionController: ObservableObject {
             ])
             finishProcessing(.failed(error.localizedDescription), sessionId: sessionId)
         }
-    }
-
-    private func requestUploadConsent(destinations: [UploadDestination]) -> UploadConsent {
-        #if os(macOS)
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Send evidence to selected AI services?"
-        // `includesClipVideo` was snapshotted from ProviderWireMedia.willUploadClip
-        // for every selected service before this consent sheet is displayed.
-        let uploadsClip = destinations.contains(where: \.includesClipVideo)
-        let details = destinations.map { destination in
-            "• \(destination.serviceName) — \(destination.provider)\n  \(destination.endpoint)\n  Model: \(destination.model.isEmpty ? "(none)" : destination.model)\n  \(destination.includesClipVideo ? "Google may receive the size-capped clip video (including clip audio)." : "Stills and transcript excerpts only; no clip video.")"
-        }.joined(separator: "\n")
-        let payload = uploadsClip
-            ? "Stills and transcript excerpts, window titles, scrubbed URLs, Shot notes, and product context may leave this Mac. Selected Google services may also receive the size-capped clip video; clip audio will leave this Mac with that clip."
-            : "Stills and transcript excerpts, window titles, scrubbed URLs, Shot notes, and product context may leave this Mac. Clip video and the master movie are not uploaded."
-        alert.informativeText = """
-        Destinations (serial upload):
-        \(details.isEmpty ? "No valid selected service." : details)
-
-        \(payload) The archive (session.mp4, full transcript, raw events) stays local. Keychain storage is not consent. This sheet runs at Stop before transcription.
-        """
-        alert.addButton(withTitle: "Approve upload")
-        alert.addButton(withTitle: "Local export only")
-        let approved = alert.runModal() == .alertFirstButtonReturn
-        AgentLog.event("consent_result", [
-            "approved": approved ? "1" : "0",
-            "destinations": String(destinations.count),
-            "clip": (approved && uploadsClip) ? "1" : "0"
-        ])
-        return UploadConsent(
-            approved: approved,
-            approvedAt: Date(),
-            provider: destinations.first?.provider ?? "",
-            endpoint: destinations.first?.endpoint ?? "",
-            model: destinations.first?.model ?? "",
-            includesClipAudio: approved && uploadsClip,
-            includesClipVideo: approved && uploadsClip,
-            includesStills: approved,
-            destinations: destinations
-        )
-        #else
-        return .denied
-        #endif
     }
 
     private func captureShot() async {
@@ -2072,25 +1982,6 @@ enum SystemPrivacySettings {
 }
 #endif
 
-/// Stop's teardown-vs-timeout race must resume its continuation exactly once.
-private final class StopResumeOnce: @unchecked Sendable {
-    private let lock = NSLock()
-    private var resumed = false
-
-    @discardableResult
-    func resume(
-        _ continuation: CheckedContinuation<Result<Void, Error>, Never>,
-        _ value: Result<Void, Error>
-    ) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !resumed else { return false }
-        resumed = true
-        continuation.resume(returning: value)
-        return true
-    }
-}
-
 enum ScreenSnap {
     /// Still of the recorded display only. `displayID` is the id pinned at Start; nil (no recording pinned)
     /// resolves the area the same way. There is no fallback to the main display and a failed crop fails the
@@ -2151,11 +2042,6 @@ enum ScreenSnap {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: evenW, height: evenH))
         return ctx.makeImage() ?? image
     }
-}
-
-/// Carries `stop()` failure off `Task.detached` onto MainActor halt (C2).
-private final class HaltStopBox: @unchecked Sendable {
-    var message: String?
 }
 
 extension SessionController {

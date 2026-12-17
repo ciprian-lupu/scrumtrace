@@ -391,7 +391,7 @@ struct SettingsView: View {
             }
             Section("Export") {
                 Toggle("Include full transcript in session-pack.zip", isOn: $settings.includeFullTranscriptInZip)
-                Text("Off by default. The local archive always keeps full_transcript.json. Agents receive export/ only. Stop asks for upload consent before transcription and any upload.")
+                Text("Off by default. The local archive always keeps full_transcript.json. Agents receive export/ only. Review AI evidence after transcription. Cloud speech requires separate audio approval before transcription.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

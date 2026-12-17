@@ -184,12 +184,12 @@ def test_frame_ref_basename_resolves() -> None:
     assert "firstMatch(name: name, stem: collapsed" in resolve
     assert "func resolvePath" in validator
     assert "func applyExportEvidence" in validator
-    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionProcessor.swift").read_text()
-    eval_slice = processor.split("private func evaluateSlice")[1].split("private func tasks(")[0]
+    processor = (ROOT / "ScrumTrace" / "Processing" / "SessionEvaluation.swift").read_text()
+    eval_slice = processor.split("private func evidenceRequest")[1].split("private func tasks(")[0]
     assert "existingSessionFile" in eval_slice
     assert "fileExists(atPath: url.path), seenImage" not in eval_slice
     assert "sessionURL: sessionURL" in eval_slice.split("SliceEvaluationRequest")[1]
-    assert eval_slice.count("abortedForAuth") >= 3
+    assert eval_slice.index("abortedForAuth") < eval_slice.index("evidenceRequest(") < eval_slice.rindex("abortedForAuth")
     assert eval_slice.rfind("abortedForAuth") < eval_slice.find("evaluateWithRetry(provider: provider")
     assert "provider.evaluate(" not in eval_slice
     assert "jpegPayload(url: url, sessionRoot: sessionURL)" in eval_slice

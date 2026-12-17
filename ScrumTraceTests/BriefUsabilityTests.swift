@@ -245,8 +245,8 @@ final class BriefUsabilityTests: XCTestCase {
     }
 
     func testReviewTitlesStayShortAndOpenQuestionsDecode() throws {
-        XCTAssertEqual(SessionProcessor.reviewTitle("  Hello\n world ", fallback: "fallback"), "Hello world")
-        XCTAssertEqual(SessionProcessor.reviewTitle(String(repeating: "a", count: 300), fallback: ""), String(repeating: "a", count: 99) + "…")
+        XCTAssertEqual(SessionEvaluation.reviewTitle("  Hello\n world ", fallback: "fallback"), "Hello world")
+        XCTAssertEqual(SessionEvaluation.reviewTitle(String(repeating: "a", count: 300), fallback: ""), String(repeating: "a", count: 99) + "…")
         XCTAssertEqual(try JSONDecoder().decode(TaskKind.self, from: Data("\"open_question\"".utf8)), .openQuestion)
     }
 

@@ -2,7 +2,7 @@
 
 Read this before changing product code, gates, remotes, or TCC/signing. The working spec is [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Mac debug loop: [AGENT_DEBUG.md](AGENT_DEBUG.md). Hardware results: [samples/GATE_LOG.md](samples/GATE_LOG.md) (empty until a Mac run).
 
-Snapshot date: **2026-12-12**. The audit fixes are on the review branch targeting `develop`. The last installed build recorded here is from 2026-11-17. Hardware gates remain open. Update the snapshot when status in this file changes.
+Snapshot date: **2026-12-17**. PR #22 was merged into `develop` at `160cf60` and that version was installed. The recording and review improvements below are local changes on `feature/recording-review-pipeline`. Hardware gates remain open. Update the snapshot when status in this file changes.
 
 ## What this is
 
@@ -50,6 +50,10 @@ Hard rules:
 **Software for phases -1 through 6 and contracts C1–C5 is in the tree.** The `SCRUMTRACE_AUDIT.md` Part E queue (TASK-01–17) and the remaining Part C/G *code* leftovers that can be done without a Mac or Apple secrets are implemented on `develop`. Linux contract tests pass: `bash scripts/run_linux_tests.sh`.
 
 **Hardware gates are not closed.** `samples/GATE_LOG.md` has no PASS rows. No Mac has run Gate −0 after these fixes. Treat Record, pause, Whisper, and drift as **unproven** until that log is filled.
+
+On 2026-12-17 the user approved five refinements to existing features and five engineering changes. The recording bar now shows separate microphone and system meters and offers categorized Pins. Transcript review aligns two results with playback and previews per-context spelling corrections. Corrections require manual promotion. External analysis now waits for review of actual prompts and JPEGs after local transcription and slicing. Approval is bound to the reviewed inputs. Cloud speech retains separate prior audio consent. Capture teardown, transcription, evaluation, approval and export have independent components. The processor checkpoints stages before work, including synthesis before refreshing the manifest. Startup shares a background index with recovery, retention and the library. Deletion rechecks the manifest, folder identity and live lock. Hosted tests isolate paths, defaults and session state. The installed build is still the PR #22 version. These refinements have not been tested with live capture or external services. Project memory and the other new feature proposals were excluded.
+
+Validation on 2026-12-17 used temporary sessions and test doubles. The native run with synthetic brief fixtures and AppKit snapshots enabled passed 609 tests, skipped eight opt-in diagnostics and had zero failures. The Linux contracts passed on the Mac. The synthetic review showed JPEG content and the two transcript columns in a shared timeline. No live recording, provider upload or hardware gate ran.
 
 On 2026-12-12 the audit branch added regression tests for startup cleanup, retention, speaker edits, upload decisions, evidence, recovery and the gate inspector. Automatic cleanup now requires a readable manifest matching its folder. Retention considers the entire vault and requires every stage to be done. A manual primary transcript change waits for Retry and revokes prior upload approval before replacing text. A saved refusal still applies to unchanged destinations. SessionManifest exposes a read-only lifecycle and delegates changes to its typed transitions. No changes to the manifest encoding, installed app, permissions or hardware gate results.
 

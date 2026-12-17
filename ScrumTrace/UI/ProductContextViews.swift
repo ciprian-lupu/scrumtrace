@@ -22,7 +22,7 @@ struct ProductContextsSettingsView: View {
 
     var body: some View {
         Section("Product contexts") {
-            Text("Save a context for each product or type of call. You will confirm one before every recording; changes here apply to future recordings.")
+            Text("Save a context for each product or type of call. You will confirm one before every recording; context details apply to future recordings.")
                 .font(.caption).foregroundStyle(.secondary)
             if let issue = settings.contextLibraryIssue {
                 Text(issue).foregroundStyle(.red)
@@ -147,6 +147,15 @@ struct ProductContextEditor: View {
                     .accessibilityIdentifier("context.repository")
                 TextField("Tech stack (optional)", text: $profile.product.techStack, axis: .vertical)
                     .lineLimit(2...4).accessibilityIdentifier("context.stack")
+                LabeledContent("Transcript glossary") {
+                    TextEditor(text: $profile.glossaryText)
+                        .frame(height: 76)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(.tertiary))
+                        .accessibilityLabel("Transcript glossary")
+                        .accessibilityIdentifier("context.glossary")
+                }
+                Text("One correction per line, e.g. Stefan = Ștefan. Review transcription results lets you preview and apply these rules locally to any recording of this project.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.textFieldStyle(.roundedBorder)
             Text("Use a name you will recognize before a call. If the product name is blank, the context name is used in the brief and tasks.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -287,5 +296,12 @@ final class RecordingContextPresenter: NSObject, NSWindowDelegate {
         closing?.close()
         controller = nil
         callback?(product)
+    }
+}
+
+extension SavedProductContext {
+    var glossaryText: String {
+        get { glossary ?? "" }
+        set { glossary = newValue.isEmpty ? nil : newValue }
     }
 }

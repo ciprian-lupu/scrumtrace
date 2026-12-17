@@ -838,6 +838,48 @@ final class SessionLibraryTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testLaunchAndWindowShareOneBackgroundIndexAndFilterOnlyExpiredOrAbandonedRows() async throws {
+        try await withFixture { f in
+            let abandoned = try f.vault.createSession(product: .empty)
+            let counter = LoadCounter()
+            let library = SessionLibrary(vault: f.vault, loadManifest: { vault, id in
+                XCTAssertFalse(Thread.isMainThread)
+                counter.increment()
+                return try vault.loadManifest(id: id)
+            })
+            let launch = library.refresh(launchRetentionDays: 1)
+            await library.refresh().value
+            await launch.value
+            XCTAssertEqual(counter.value, 5)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.url.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: f.vault.sessionURL(id: f.completed).path))
+            XCTAssertEqual(library.entries.map(\.id), [f.unfinished, f.offline, f.corrupt])
+            await library.refresh().value
+            XCTAssertEqual(counter.value, 5, "An unchanged published row is reused on the next refresh")
+        }
+    }
+
+    @MainActor
+    func testARetryDuringLaunchCannotBeDeletedOrPublishedAsCompleted() async throws {
+        try await withFixture { f in
+            let expired = f.completed
+            let library = SessionLibrary(vault: f.vault, loadManifest: { vault, id in
+                let indexed = try vault.loadManifest(id: id)
+                if id == expired && indexed.pipelineStatus == .completed {
+                    var retry = indexed
+                    retry.fixtureStatus = .transcribing
+                    retry.fixtureStages = []
+                    try vault.write(manifest: &retry)
+                }
+                return indexed
+            })
+            await library.refresh(launchRetentionDays: 1).value
+            XCTAssertEqual(try f.vault.loadManifest(id: expired).pipelineStatus, .transcribing)
+            XCTAssertEqual(library.entries.first { $0.id == expired }?.summary?.pipelineStatus, .transcribing)
+        }
+    }
+
     // MARK: Refresh
 
     @MainActor

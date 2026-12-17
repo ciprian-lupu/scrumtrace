@@ -162,7 +162,24 @@ final class RecordingSafeguardTests: XCTestCase {
         }
     }
 
-    // The stop branch (`disk_low_stop`, then the normal Stop) is pinned in scripts/test_contracts.py rather than driven
-    // here: Stop ends in `AgentLog.setRecording(false, …)`, which removes the real `recording.lock` in
-    // ~/Library/Logs/ScrumTrace, and a unit test must not do that while the installed app may be recording.
+    @MainActor
+    func testCriticalDiskBudgetRunsStopAndReleasesOnlyTheFixtureLock() async throws {
+        try await withController { controller, log in
+            let lock = log.deletingLastPathComponent().appendingPathComponent("recording.lock")
+            guard AgentLog.recordingLockURL == lock else { return XCTFail("Unexpected recording lock path") }
+            AgentLog.setRecording(true, sessionId: "disk-test")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: lock.path))
+            controller.freeDiskBytes = { _ in 499_999_999 }
+            controller.phase = .recording
+            controller.checkDiskSpaceWhileRecording()
+            for _ in 0..<100 where controller.isRecording || controller.isBusy {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let recorded = try self.events(at: log)
+            XCTAssertTrue(recorded.contains("disk_low_stop"))
+            XCTAssertTrue(recorded.contains("stop_requested"))
+            XCTAssertFalse(controller.isRecording)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: lock.path))
+        }
+    }
 }

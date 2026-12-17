@@ -16,6 +16,7 @@ enum RecordingAction: String, CaseIterable, Identifiable, Sendable {
     case copyExportPath
     case retryAnalysis
     case regenerateLocalExport
+    case reviewTranscriptions
     case reviewSpeakers
     case revealArchive
     case revealFolder
@@ -26,7 +27,7 @@ enum RecordingAction: String, CaseIterable, Identifiable, Sendable {
     /// A session whose manifest was read, in menu order.
     static let readableActions: [RecordingAction] = [
         .revealExport, .openInClaude, .openInChatGPT, .openPrivateArchiveInCodex, .openBrief, .copyExportPath,
-        .retryAnalysis, .regenerateLocalExport, .reviewSpeakers, .revealArchive, .delete
+        .retryAnalysis, .regenerateLocalExport, .reviewTranscriptions, .reviewSpeakers, .revealArchive, .delete
     ]
 
     /// A session whose manifest could not be read: nothing that trusts its contents.
@@ -42,6 +43,7 @@ enum RecordingAction: String, CaseIterable, Identifiable, Sendable {
         case .copyExportPath: return "Copy export path"
         case .retryAnalysis: return "Retry analysis"
         case .regenerateLocalExport: return "Regenerate local export"
+        case .reviewTranscriptions: return "Review transcription results"
         case .reviewSpeakers: return "Review speakers…"
         case .revealArchive: return "Reveal archive…"
         case .revealFolder: return "Reveal folder…"
@@ -59,6 +61,7 @@ enum RecordingAction: String, CaseIterable, Identifiable, Sendable {
         case .copyExportPath: return "doc.on.clipboard"
         case .retryAnalysis: return "arrow.clockwise"
         case .regenerateLocalExport: return "arrow.clockwise.circle"
+        case .reviewTranscriptions: return "text.bubble"
         case .reviewSpeakers: return "person.2"
         case .revealArchive: return "archivebox"
         case .revealFolder: return "folder.badge.questionmark"
@@ -69,7 +72,8 @@ enum RecordingAction: String, CaseIterable, Identifiable, Sendable {
     /// Actions that change a session or show its private files wait for recording and analysis to finish.
     var needsIdleCapture: Bool {
         switch self {
-        case .openPrivateArchiveInCodex, .retryAnalysis, .regenerateLocalExport, .reviewSpeakers, .revealArchive, .revealFolder, .delete:
+        case .openPrivateArchiveInCodex, .retryAnalysis, .regenerateLocalExport, .reviewTranscriptions,
+             .reviewSpeakers, .revealArchive, .revealFolder, .delete:
             return true
         case .revealExport, .openInClaude, .openInChatGPT, .openBrief, .copyExportPath:
             return false
@@ -95,6 +99,7 @@ enum RecordingAction: String, CaseIterable, Identifiable, Sendable {
         case .copyExportPath: return "main_copy_export_path"
         case .retryAnalysis: return "main_retry"
         case .regenerateLocalExport: return "main_local_export"
+        case .reviewTranscriptions: return "main_review_transcriptions"
         case .reviewSpeakers: return "main_review_speakers"
         case .revealArchive: return "main_reveal_archive"
         case .revealFolder: return "main_reveal_folder"
@@ -411,6 +416,7 @@ struct RecordingsDependencies {
     var openPrivateArchiveInCodex: @MainActor (String) -> String?
     /// False when the brief is not a usable export file.
     var openBrief: @MainActor (String) -> Bool
+    var reviewTranscriptions: @MainActor (String) -> Void
     var retryAnalysis: @MainActor (String) -> Void
     var regenerateLocalExport: @MainActor (String) -> Void = { _ in }
     /// Puts the validated folder's path on the pasteboard. The path is never logged.
@@ -458,6 +464,7 @@ struct RecordingsDependencies {
                 guard let url = SessionFileAccess.briefURL(vault: vault, id: id) else { return false }
                 return NSWorkspace.shared.open(url)
             },
+            reviewTranscriptions: { controller.reviewTranscriptions(sessionId: $0) },
             retryAnalysis: { controller.retryAnalysis(sessionId: $0) },
             regenerateLocalExport: { controller.regenerateLocalExport(sessionId: $0) },
             copyExportPath: { folder in
@@ -912,7 +919,7 @@ final class RecordingsModel: ObservableObject {
             return entry.summary?.importOrigin?.kind == .imported
                 ? "Use Analyze a copy in Origin & analysis to preserve the imported results."
                 : nil
-        case .revealExport, .copyExportPath, .revealArchive, .revealFolder:
+        case .revealExport, .copyExportPath, .reviewTranscriptions, .revealArchive, .revealFolder:
             return nil
         }
     }
@@ -969,6 +976,9 @@ final class RecordingsModel: ObservableObject {
             dependencies.regenerateLocalExport(id)
             reloadDetail(id)
             refresh()
+        case .reviewTranscriptions:
+            log(action, id)
+            dependencies.reviewTranscriptions(id)
         case .reviewSpeakers:
             log(action, id)
             reviewedSessionId = id
@@ -1661,7 +1671,7 @@ struct RecordingsView: View {
             toolbarButton(.retryAnalysis)
 
             Menu {
-                selectionMenuItems([.regenerateLocalExport, .reviewSpeakers, .revealArchive, .revealFolder])
+                selectionMenuItems([.regenerateLocalExport, .reviewTranscriptions, .reviewSpeakers, .revealArchive, .revealFolder])
             } label: {
                 Label("More actions", systemImage: "ellipsis.circle")
             }

@@ -10,11 +10,11 @@ enum OnboardingWindow {
     private static var retained: OnboardingPanelController?
 
     static var hasCompleted: Bool {
-        UserDefaults.standard.bool(forKey: seenKey)
+        AppStoragePaths.defaults.bool(forKey: seenKey)
     }
 
     static func markCompleted() {
-        UserDefaults.standard.set(true, forKey: seenKey)
+        AppStoragePaths.defaults.set(true, forKey: seenKey)
     }
 
     static func presentIfNeeded() {

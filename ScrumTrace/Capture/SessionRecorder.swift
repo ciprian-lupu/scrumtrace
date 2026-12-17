@@ -120,6 +120,23 @@ final class SessionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
         return try writerQueue.sync(execute: body)
     }
 
+    private var systemMeter = AudioMeter()
+    private var micMeter = AudioMeter()
+
+    var audioMeters: RecordingAudioMeters {
+        syncWriter {
+            let now = ProcessInfo.processInfo.systemUptime
+            func value(_ meter: AudioMeter, muted: Bool) -> AudioMeterReading {
+                guard meter.enabled else { return .disabled }
+                if paused { return .paused }
+                if muted { return .muted }
+                return meter.reading(now: now)
+            }
+            return RecordingAudioMeters(system: value(systemMeter, muted: audioMute.allMuted),
+                                        microphone: value(micMeter, muted: audioMute.allMuted || audioMute.micMuted))
+        }
+    }
+
     var isPaused: Bool {
         syncWriter { paused }
     }
@@ -285,6 +302,9 @@ final class SessionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
             let pauseNow = shouldPauseCapture()
             syncWriter {
                 self.microphoneWav = mic
+                self.systemMeter = AudioMeter()
+                // If the requested mic failed to attach, warn instead of treating it as disabled.
+                self.micMeter = AudioMeter(enabled: includeMicrophone)
                 self.stream = stream
                 self.windowFilter = captureWindow == nil ? nil : filter
                 self.recordedDisplay = chosenDisplay
@@ -452,6 +472,8 @@ final class SessionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
         syncWriter {
             guard self.paused != next else { return }
             self.paused = next
+            self.systemMeter = AudioMeter()
+            self.micMeter = AudioMeter(enabled: self.micMeter.enabled)
             self.resetStallCountersLocked()
             if next {
                 self.clock.beginPause()
@@ -475,6 +497,10 @@ final class SessionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     /// Quit only waits 5s; the layout must already be on disk (Gate 3).
     func setAudioMuted(all: Bool, microphone: Bool) {
         syncWriter {
+            if self.audioMute.allMuted != all { self.systemMeter = AudioMeter() }
+            if (self.audioMute.allMuted || self.audioMute.micMuted) != (all || microphone) {
+                self.micMeter = AudioMeter(enabled: self.micMeter.enabled)
+            }
             self.audioMute.set(all: all, microphone: microphone,
                 at: CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())))
         }
@@ -700,6 +726,10 @@ final class SessionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
                     return
                 }
                 audioSample = silent
+            } else if isMicrophone {
+                micMeter.receive(sampleBuffer)
+            } else {
+                systemMeter.receive(sampleBuffer)
             }
         }
         switch type {
@@ -1404,6 +1434,8 @@ final class SessionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
                     start: host.map(CMTimeGetSeconds) ?? .nan,
                     duration: Double(copy.frameLength) / copy.format.sampleRate) {
                     RecordingAudioMute.silencePCM(copy)
+                } else {
+                    self.micMeter.receive(copy)
                 }
                 self.writeEngineBuffer(copy, hostTime: host)
             }
